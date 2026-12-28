@@ -1,6 +1,7 @@
 pub mod active_file_name;
 pub mod dock;
 pub mod history_manager;
+mod hosting;
 pub mod invalid_item_view;
 pub mod item;
 mod modal_layer;
@@ -30,6 +31,10 @@ pub mod workspace_error;
 mod workspace_settings;
 
 pub use dock::Panel;
+pub use hosting::{
+    Hostable, MovePanelToDock, MovePanelToWindow, SatelliteWindow, editor_window_for,
+    update_in_editor_window,
+};
 pub use multi_workspace::{
     CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
@@ -1047,6 +1052,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
     toast_layer::init(cx);
+    hosting::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
     cx.on_app_quit(flush_windows_serialization_on_quit).detach();
@@ -1716,6 +1722,7 @@ pub struct Workspace {
     status_bar: Entity<StatusBar>,
     pub(crate) modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
+    hosting: hosting::Hosting,
     titlebar_item: Option<AnyView>,
     window_tabs_item: Option<AnyView>,
     titlebar_focus_handle: FocusHandle,
@@ -2104,9 +2111,21 @@ impl Workspace {
         )
         .detach();
 
-        let left_dock = Dock::new(DockPosition::Left, modal_layer.clone(), window, cx);
-        let bottom_dock = Dock::new(DockPosition::Bottom, modal_layer.clone(), window, cx);
-        let right_dock = Dock::new(DockPosition::Right, modal_layer.clone(), window, cx);
+        let hosting = hosting::Hosting::default();
+        let [left_dock, bottom_dock, right_dock] = [
+            DockPosition::Left,
+            DockPosition::Bottom,
+            DockPosition::Right,
+        ]
+        .map(|position| {
+            Dock::new(
+                position,
+                modal_layer.clone(),
+                hosting.popped_out.clone(),
+                window,
+                cx,
+            )
+        });
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
@@ -2234,6 +2253,7 @@ impl Workspace {
             status_bar,
             modal_layer,
             toast_layer,
+            hosting,
             titlebar_item: None,
             window_tabs_item: None,
             titlebar_focus_handle: cx.focus_handle(),
@@ -2995,6 +3015,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.forget_hosted_panel(panel.entity_id(), window, cx);
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
@@ -4964,10 +4985,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut did_focus_panel = false;
-        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
-            did_focus_panel
-        });
+        if let Some(panel) = self.popped_out_panel::<T>() {
+            did_focus_panel = !self.is_hosted_panel_focused(panel.panel_id(), window, cx);
+            if did_focus_panel {
+                self.show_hosted_panel(panel.panel_id(), true, window, cx);
+            } else if !WorkspaceSettings::get_global(cx).close_panel_on_toggle {
+                self.focus_editor_window(window, cx);
+            }
+        } else {
+            self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
+                did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+                did_focus_panel
+            });
+        }
 
         if !did_focus_panel && WorkspaceSettings::get_global(cx).close_panel_on_toggle {
             self.close_panel::<T>(window, cx);
@@ -4996,6 +5026,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Arc<dyn PanelHandle>> {
+        let popped_out = self
+            .popped_out_panels()
+            .find(|panel| panel.remote_id() == Some(panel_id));
+        if let Some(popped_out) = popped_out.cloned() {
+            self.show_hosted_panel(popped_out.panel_id(), true, window, cx);
+            return Some(popped_out);
+        }
+
         let mut panel = None;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_proto_id(panel_id) {
@@ -5023,6 +5061,10 @@ impl Workspace {
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
+        if let Some(panel) = self.popped_out_panel::<T>() {
+            self.show_hosted_panel(panel.panel_id(), true, window, cx);
+            return Some(panel);
+        }
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
@@ -5064,6 +5106,10 @@ impl Workspace {
 
     /// Open the panel of the given type
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.popped_out_panel::<T>() {
+            self.show_hosted_panel(panel.panel_id(), false, window, cx);
+            return;
+        }
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 dock.update(cx, |dock, cx| {
@@ -5077,6 +5123,10 @@ impl Workspace {
     /// Open the panel of the given type, dismissing any zoomed items that
     /// would obscure it (e.g. a zoomed terminal).
     pub fn reveal_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_panel_popped_out::<T>() {
+            self.open_panel::<T>(window, cx);
+            return;
+        }
         let dock_position = self.all_docks().iter().find_map(|dock| {
             let dock = dock.read(cx);
             dock.panel_index_for_type::<T>().map(|_| dock.position())
@@ -5085,7 +5135,11 @@ impl Workspace {
         self.open_panel::<T>(window, cx);
     }
 
-    pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.popped_out_panel::<T>() {
+            self.hide_hosted_panel(panel.panel_id(), window, cx);
+            return;
+        }
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
                 if dock.panel::<T>().is_some() {
@@ -9036,8 +9090,8 @@ impl Workspace {
         div
     }
 
-    pub fn has_active_modal(&self, _: &mut Window, cx: &mut App) -> bool {
-        self.modal_layer.read(cx).has_active_modal()
+    pub fn has_active_modal(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.modal_layer_for(window).read(cx).has_active_modal()
     }
 
     pub fn active_modal<V: ManagedView + 'static>(&self, cx: &App) -> Option<Entity<V>> {
@@ -9055,13 +9109,13 @@ impl Workspace {
     where
         B: FnOnce(&mut Window, &mut Context<V>) -> V,
     {
-        self.modal_layer.update(cx, |modal_layer, cx| {
+        self.modal_layer_for(window).update(cx, |modal_layer, cx| {
             modal_layer.toggle_modal(window, cx, build)
         })
     }
 
     pub fn hide_modal(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        self.modal_layer
+        self.modal_layer_for(window)
             .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx))
     }
 
@@ -9082,7 +9136,8 @@ impl Workspace {
     }
 
     pub fn toggle_status_toast<V: ToastView>(&mut self, entity: Entity<V>, cx: &mut App) {
-        self.toast_layer
+        self.active_toast_layer(cx)
+            .clone()
             .update(cx, |toast_layer, cx| toast_layer.toggle_toast(cx, entity))
     }
 
@@ -13310,6 +13365,7 @@ pub fn with_active_or_new_workspace(
 ) {
     match cx
         .active_window()
+        .map(|window| editor_window_for(window, cx))
         .and_then(|w| w.downcast::<MultiWorkspace>())
     {
         Some(multi_workspace) => {

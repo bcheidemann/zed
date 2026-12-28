@@ -1545,7 +1545,8 @@ impl MultiWorkspace {
             self.held.remove(index);
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
-        workspace.update(cx, |workspace, _cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.close_satellites(cx);
             workspace.session_id.take();
             workspace._schedule_serialize_workspace.take();
             workspace._serialize_workspace_task.take();
