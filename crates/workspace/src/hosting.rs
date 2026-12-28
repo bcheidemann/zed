@@ -308,6 +308,14 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
+// `persistent_name` is a storage key, so it is not always fit for display.
+fn window_title(panel: &dyn PanelHandle, window: &Window, cx: &App) -> SharedString {
+    panel
+        .icon_tooltip(window, cx)
+        .unwrap_or_else(|| panel.persistent_name())
+        .into()
+}
+
 impl Workspace {
     pub fn register_hostable_panel<T: Hostable>(&mut self) {
         self.hosting.view_listers.insert(
@@ -921,8 +929,12 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
     };
 
     let panel = content.panel.clone();
-    let Ok((viewport_size, default_width)) = editor_window.update(cx, |_, window, cx| {
-        (window.viewport_size(), panel.default_size(window, cx))
+    let Ok((viewport_size, default_width, title)) = editor_window.update(cx, |_, window, cx| {
+        (
+            window.viewport_size(),
+            panel.default_size(window, cx),
+            window_title(panel.as_ref(), window, cx),
+        )
     }) else {
         return;
     };
@@ -953,7 +965,7 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
     options.show = true;
     options.owner = Some(editor_window);
     if let Some(titlebar) = options.titlebar.as_mut() {
-        titlebar.title = Some(panel.persistent_name().into());
+        titlebar.title = Some(title);
     }
 
     let open_window = cx.open_window(options, {
@@ -1193,7 +1205,7 @@ impl SatelliteWindow {
         }
         if let Some(content) = content {
             let panel = content.panel.clone();
-            self.title = panel.persistent_name().into();
+            self.title = window_title(panel.as_ref(), window, cx);
             self.content = Some(Content {
                 _observation: cx.observe(&content.workspace, |_, _, cx| cx.notify()),
                 workspace: content.workspace.downgrade(),
