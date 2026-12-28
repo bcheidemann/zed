@@ -554,7 +554,7 @@ impl Dock {
     }
 
     fn is_popped_out(&self, panel_id: EntityId) -> bool {
-        self.popped_out.borrow().contains(&panel_id)
+        self.popped_out.borrow().contains_key(&panel_id)
     }
 
     /// Stops showing a panel that is moving to its own window, without
@@ -918,12 +918,18 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut visible = serialized.visible;
         if let Some(active_panel) = serialized
             .active_panel
             .as_deref()
             .filter(|_| serialized.visible)
             && let Some(idx) = self.panel_index_for_persistent_name(active_panel, cx)
         {
+            // The panel that was open here now has its own window.
+            visible = self
+                .panel_entries
+                .get(idx)
+                .is_some_and(|entry| !self.is_popped_out(entry.panel.panel_id()));
             self.activate_panel_internal(idx, window, cx);
         }
         if serialized.zoom
@@ -931,7 +937,7 @@ impl Dock {
         {
             panel.set_zoomed(true, window, cx)
         }
-        self.set_open_internal(serialized.visible, window, cx);
+        self.set_open_internal(visible, window, cx);
     }
 
     pub(crate) fn finish_restoration(&mut self) {

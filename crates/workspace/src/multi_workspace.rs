@@ -11,7 +11,7 @@ use project::{DisableAiSettings, Project, WorktreePaths};
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 pub use settings::SidebarSide;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use ui::prelude::*;
@@ -25,7 +25,9 @@ use ui::{ContextMenu, right_click_menu};
 
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
+use crate::hosting::{Layout, WindowHosting};
 use crate::open_remote_project_with_existing_connection;
+use crate::persistence::model::SerializedSatellite;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
     OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
@@ -351,6 +353,7 @@ pub struct MultiWorkspace {
     /// chrome ownership, as that might cause a double lease. Kept in sync with
     /// `active_workspace`.
     active_workspace_id: Rc<Cell<EntityId>>,
+    hosting: WindowHosting,
     sidebar: Option<Box<dyn SidebarHandle>>,
     sidebar_open: bool,
     sidebar_overlay: Option<AnyView>,
@@ -401,8 +404,14 @@ impl MultiWorkspace {
         Self::subscribe_to_workspace(&workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = Rc::new(Cell::new(workspace.entity_id()));
+        let hosting = Rc::new(RefCell::new(Layout::new(window.window_handle())));
         workspace.update(cx, |workspace, cx| {
-            workspace.set_multi_workspace(weak_self, active_workspace_id.clone(), cx);
+            workspace.set_multi_workspace(
+                weak_self,
+                active_workspace_id.clone(),
+                hosting.clone(),
+                cx,
+            );
         });
         Self {
             window_id: window.window_handle().window_id(),
@@ -413,6 +422,7 @@ impl MultiWorkspace {
             }],
             project_groups: Vec::new(),
             active_workspace_id,
+            hosting,
             sidebar: None,
             sidebar_open: false,
             sidebar_overlay: None,
@@ -880,8 +890,9 @@ impl MultiWorkspace {
         Self::subscribe_to_workspace(workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = self.active_workspace_id.clone();
+        let hosting = self.hosting.clone();
         workspace.update(cx, |workspace, cx| {
-            workspace.set_multi_workspace(weak_self, active_workspace_id, cx);
+            workspace.set_multi_workspace(weak_self, active_workspace_id, hosting, cx);
         });
 
         let entity = cx.entity();
@@ -1489,6 +1500,8 @@ impl MultiWorkspace {
         // workspace (which is now the chrome owner per `owns_window_chrome`).
         workspace.update(cx, |workspace, cx| {
             workspace.refresh_window_state(window, cx);
+            workspace.sync_hosted_panels(window, cx);
+            workspace.sync_satellites(cx);
         });
 
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged { source_workspace });
@@ -1546,7 +1559,7 @@ impl MultiWorkspace {
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
         workspace.update(cx, |workspace, cx| {
-            workspace.close_satellites(cx);
+            workspace.leave_window(cx);
             workspace.session_id.take();
             workspace._schedule_serialize_workspace.take();
             workspace._serialize_workspace_task.take();
@@ -1597,12 +1610,34 @@ impl MultiWorkspace {
                 .collect::<Vec<_>>(),
             sidebar_open: self.sidebar_open,
             sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
+            satellites: self.hosting.borrow().serialized(),
         };
         let window_id = self.window_id;
         let kvp = db::kvp::KeyValueStore::global(cx);
         async move {
             crate::persistence::write_multi_workspace_state(&kvp, window_id, state).await;
         }
+    }
+
+    /// Pops panels out again as they were in an earlier session. Panels that
+    /// have not loaded yet follow when they are added.
+    pub(crate) fn restore_satellites(
+        &mut self,
+        satellites: &[SerializedSatellite],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hosting.borrow_mut().restore(satellites);
+        self.workspace().clone().update(cx, |workspace, cx| {
+            workspace.sync_hosted_panels(window, cx);
+            workspace.sync_satellites(cx);
+        });
+        self.serialize(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serialized_satellites(&self) -> Vec<SerializedSatellite> {
+        self.hosting.borrow().serialized()
     }
 
     /// Used by the quit handler to ensure pending DB writes

@@ -5,25 +5,26 @@
 //! Its views are pinned to the satellite, so their callbacks receive the
 //! satellite's `Window`. Workspace operations that need the editor window's
 //! `Window` go through [`update_in_editor_window`].
+//!
+//! Placement belongs to the editor window, not to a project: every workspace in
+//! the window keeps the same panels popped out, and a satellite shows the panel
+//! of whichever workspace is displayed.
 
-use std::{
-    any::TypeId,
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{any::TypeId, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use collections::{HashMap, HashSet};
 use gpui::{
     Action, AnyView, AnyWindowHandle, App, Bounds, Context, Entity, EntityId, FocusHandle,
-    Focusable, Global, MouseButton, Render, Subscription, WeakEntity, Window, WindowBounds,
+    Focusable, Global, MouseButton, Render, Subscription, Task, WeakEntity, Window, WindowBounds,
     WindowHandle, WindowId, WindowKind, actions, size,
 };
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
+use uuid::Uuid;
 
 use crate::{
-    CloseWindow, ModalLayer, Panel, PanelHandle, ToastLayer, Workspace, client_side_decorations,
+    CloseWindow, ModalLayer, MultiWorkspace, Panel, PanelHandle, ToastLayer, Workspace,
+    client_side_decorations, persistence::model::SerializedSatellite,
 };
 
 actions!(
@@ -48,26 +49,41 @@ pub trait Hostable: Panel {
     }
 }
 
-/// The panels that currently live outside their dock, shared with the docks.
-pub(crate) type PoppedOutPanels = Rc<RefCell<HashSet<EntityId>>>;
+/// The panels of a workspace that currently live outside their dock, shared with
+/// the docks.
+pub(crate) type PoppedOutPanels = Rc<RefCell<HashMap<EntityId, Arc<dyn PanelHandle>>>>;
 
 type ViewLister = Rc<dyn Fn(&AnyView, &App) -> Vec<EntityId>>;
+
+const SAVE_BOUNDS_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(crate) struct Hosting {
     view_listers: HashMap<TypeId, ViewLister>,
     pub(crate) popped_out: PoppedOutPanels,
-    panels: HashMap<EntityId, HostedPanel>,
+    pub(crate) layout: WindowHosting,
+}
+
+/// Where an editor window's panels are, shared by its `MultiWorkspace`, the
+/// workspaces in it and its satellites.
+pub(crate) type WindowHosting = Rc<RefCell<Layout>>;
+
+#[derive(Default)]
+pub(crate) struct Layout {
+    editor_window: Option<AnyWindowHandle>,
+    surfaces: Vec<Surface>,
     /// Set whenever a satellite is brought forward, so that forwarding an action
     /// does not then bring the editor window in front of it.
     activated_satellite: bool,
 }
 
-struct HostedPanel {
-    panel: Arc<dyn PanelHandle>,
-    view_lister: ViewLister,
-    editor_window: AnyWindowHandle,
-    bounds: Rc<Cell<Option<WindowBounds>>>,
+/// A popped out panel of an editor window, identified by its panel key.
+struct Surface {
+    key: SharedString,
+    visible: bool,
+    bounds: Option<WindowBounds>,
+    display: Option<Uuid>,
+    focus_on_open: bool,
     state: SatelliteState,
 }
 
@@ -79,10 +95,68 @@ enum SatelliteState {
 
 struct Satellite {
     window: WindowHandle<SatelliteWindow>,
-    view_id: EntityId,
     modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
-    _release_subscription: Subscription,
+}
+
+impl Layout {
+    pub(crate) fn new(editor_window: AnyWindowHandle) -> Self {
+        Self {
+            editor_window: Some(editor_window),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn serialized(&self) -> Vec<SerializedSatellite> {
+        self.surfaces
+            .iter()
+            .map(|surface| SerializedSatellite {
+                panels: vec![surface.key.to_string()],
+                visible: surface.visible,
+                bounds: surface.bounds.map(Into::into),
+                display: surface.display,
+            })
+            .collect()
+    }
+
+    /// Adopts the placement saved for this window in an earlier session.
+    pub(crate) fn restore(&mut self, satellites: &[SerializedSatellite]) {
+        for satellite in satellites {
+            for key in &satellite.panels {
+                if self.surface(key).is_none() {
+                    self.surfaces.push(Surface {
+                        key: key.clone().into(),
+                        visible: satellite.visible,
+                        bounds: satellite.bounds.clone().map(Into::into),
+                        display: satellite.display,
+                        focus_on_open: false,
+                        state: SatelliteState::Hidden,
+                    });
+                }
+            }
+        }
+    }
+
+    fn surface(&self, key: &str) -> Option<&Surface> {
+        self.surfaces.iter().find(|surface| surface.key == key)
+    }
+
+    fn surface_mut(&mut self, key: &str) -> Option<&mut Surface> {
+        self.surfaces.iter_mut().find(|surface| surface.key == key)
+    }
+
+    fn satellite_for(&self, window: AnyWindowHandle) -> Option<&Satellite> {
+        self.surfaces
+            .iter()
+            .find_map(|surface| match &surface.state {
+                SatelliteState::Shown(satellite)
+                    if satellite.window.window_id() == window.window_id() =>
+                {
+                    Some(satellite)
+                }
+                _ => None,
+            })
+    }
 }
 
 #[derive(Default)]
@@ -211,14 +285,24 @@ pub(crate) fn init(cx: &mut App) {
                     }
                 }))
             })
-            .when(!workspace.hosting.panels.is_empty(), |div| {
-                div.on_action(cx.listener(|workspace, _: &MovePanelToDock, window, cx| {
-                    let panel_ids = workspace.hosting.panels.keys().copied().collect::<Vec<_>>();
-                    for panel_id in panel_ids {
-                        workspace.dock_panel_by_id(panel_id, window, cx);
-                    }
-                }))
-            })
+            .when(
+                !workspace.hosting.layout.borrow().surfaces.is_empty(),
+                |div| {
+                    div.on_action(cx.listener(|workspace, _: &MovePanelToDock, window, cx| {
+                        let keys = workspace
+                            .hosting
+                            .layout
+                            .borrow()
+                            .surfaces
+                            .iter()
+                            .map(|surface| surface.key.clone())
+                            .collect::<Vec<_>>();
+                        for key in keys {
+                            workspace.dock_surface(&key, window, cx);
+                        }
+                    }))
+                },
+            )
         });
     })
     .detach();
@@ -238,29 +322,57 @@ impl Workspace {
     }
 
     pub fn is_hostable(&self, panel: &dyn PanelHandle) -> bool {
+        self.view_lister(panel).is_some()
+    }
+
+    fn view_lister(&self, panel: &dyn PanelHandle) -> Option<ViewLister> {
         self.hosting
             .view_listers
-            .contains_key(&panel.to_any().entity_type())
+            .get(&panel.to_any().entity_type())
+            .cloned()
     }
 
     pub(crate) fn is_popped_out(&self, panel_id: EntityId) -> bool {
-        self.hosting.panels.contains_key(&panel_id)
+        self.hosting.popped_out.borrow().contains_key(&panel_id)
     }
 
-    pub(crate) fn popped_out_panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
-        self.hosting.panels.values().map(|hosted| &hosted.panel)
+    pub(crate) fn popped_out_panels(&self) -> Vec<Arc<dyn PanelHandle>> {
+        self.hosting.popped_out.borrow().values().cloned().collect()
     }
 
     pub(crate) fn popped_out_panel<T: Panel>(&self) -> Option<Arc<dyn PanelHandle>> {
-        self.popped_out_panels()
+        self.hosting
+            .popped_out
+            .borrow()
+            .values()
             .find(|panel| panel.to_any().downcast::<T>().is_ok())
             .cloned()
     }
 
+    fn popped_out_panel_for_key(&self, key: &str) -> Option<Arc<dyn PanelHandle>> {
+        self.hosting
+            .popped_out
+            .borrow()
+            .values()
+            .find(|panel| panel.panel_key() == key)
+            .cloned()
+    }
+
+    fn popped_out_key(&self, panel_id: EntityId) -> Option<&'static str> {
+        self.hosting
+            .popped_out
+            .borrow()
+            .get(&panel_id)
+            .map(|panel| panel.panel_key())
+    }
+
     /// The window showing the panel's satellite, if it is popped out and visible.
     pub fn satellite_window<T: Panel>(&self) -> Option<AnyWindowHandle> {
-        let panel_id = self.popped_out_panel::<T>()?.panel_id();
-        match &self.hosting.panels.get(&panel_id)?.state {
+        if !self.owns_window_chrome() {
+            return None;
+        }
+        let key = self.popped_out_panel::<T>()?.panel_key();
+        match &self.hosting.layout.borrow().surface(key)?.state {
             SatelliteState::Shown(satellite) => Some(satellite.window.into()),
             SatelliteState::Hidden | SatelliteState::Opening => None,
         }
@@ -269,7 +381,7 @@ impl Workspace {
     /// Views watching for what the user can see observe the `MultiWorkspace`,
     /// but those in a satellite do not learn that the editor window was activated.
     pub(crate) fn notify_hosted_panels_of_activation(&mut self, cx: &mut Context<Self>) {
-        if self.hosting.panels.is_empty() {
+        if self.hosting.popped_out.borrow().is_empty() {
             return;
         }
         if let Some(multi_workspace) = self.multi_workspace().cloned() {
@@ -300,43 +412,150 @@ impl Workspace {
             self.show_hosted_panel(panel_id, true, window, cx);
             return;
         }
-        let Some((dock, panel)) = self.all_docks().into_iter().find_map(|dock| {
-            let panel = dock.read(cx).panel_for_id(panel_id)?.clone();
-            Some((dock.clone(), panel))
-        }) else {
-            return;
-        };
-        let Some(view_lister) = self
-            .hosting
-            .view_listers
-            .get(&panel.to_any().entity_type())
-            .cloned()
+        let Some(panel) = self
+            .all_docks()
+            .into_iter()
+            .find_map(|dock| dock.read(cx).panel_for_id(panel_id).cloned())
         else {
             return;
         };
+        // Only a `MultiWorkspace` window has somewhere to keep the placement.
+        if !self.is_hostable(panel.as_ref())
+            || self.hosting.layout.borrow().editor_window != Some(window.window_handle())
+        {
+            return;
+        }
 
-        let had_focus = panel.panel_focus_handle(cx).contains_focused(window, cx);
-        if panel.is_zoomed(window, cx) {
-            panel.set_zoomed(false, window, cx);
+        {
+            let mut layout = self.hosting.layout.borrow_mut();
+            if layout.surface(panel.panel_key()).is_none() {
+                layout.surfaces.push(Surface {
+                    key: panel.panel_key().into(),
+                    visible: true,
+                    bounds: None,
+                    display: None,
+                    focus_on_open: true,
+                    state: SatelliteState::Hidden,
+                });
+            }
         }
-        self.hosting.popped_out.borrow_mut().insert(panel_id);
-        dock.update(cx, |dock, cx| dock.release_panel(panel_id, window, cx));
-        self.hosting.panels.insert(
-            panel_id,
-            HostedPanel {
-                panel,
-                view_lister,
-                editor_window: window.window_handle(),
-                bounds: Rc::default(),
-                state: SatelliteState::Hidden,
-            },
-        );
-        if had_focus {
-            self.active_pane().focus_handle(cx).focus(window, cx);
-        }
+        self.sync_hosted_panels(window, cx);
         self.show_hosted_panel(panel_id, true, window, cx);
+        self.save_hosting(cx);
         self.serialize_workspace(window, cx);
         cx.notify();
+    }
+
+    /// Moves panels in or out of their docks to match the window's placement.
+    /// `window` must be the editor window.
+    pub(crate) fn sync_hosted_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panels = self
+            .all_docks()
+            .into_iter()
+            .flat_map(|dock| {
+                dock.read(cx)
+                    .panels()
+                    .map(|panel| (dock.clone(), panel.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for (dock, panel) in panels {
+            let panel_id = panel.panel_id();
+            let Some(view_lister) = self.view_lister(panel.as_ref()) else {
+                continue;
+            };
+            let should_pop_out = self
+                .hosting
+                .layout
+                .borrow()
+                .surface(panel.panel_key())
+                .is_some();
+            match (should_pop_out, self.is_popped_out(panel_id)) {
+                (true, false) => {
+                    let had_focus = panel.panel_focus_handle(cx).contains_focused(window, cx);
+                    if panel.is_zoomed(window, cx) {
+                        panel.set_zoomed(false, window, cx);
+                    }
+                    self.hosting.popped_out.borrow_mut().insert(panel_id, panel);
+                    dock.update(cx, |dock, cx| dock.release_panel(panel_id, window, cx));
+                    if had_focus {
+                        self.active_pane().focus_handle(cx).focus(window, cx);
+                    }
+                }
+                (false, true) => {
+                    self.hosting.popped_out.borrow_mut().remove(&panel_id);
+                    unpin_views(&panel, &view_lister, window.window_handle(), cx);
+                }
+                (true, true) | (false, false) => {}
+            }
+        }
+    }
+
+    /// Marks a panel that is about to be added to a dock, so that the dock does
+    /// not show it if it belongs in a satellite.
+    pub(crate) fn hold_back_hosted_panel(&self, panel: Arc<dyn PanelHandle>) {
+        if self.is_hostable(panel.as_ref())
+            && self
+                .hosting
+                .layout
+                .borrow()
+                .surface(panel.panel_key())
+                .is_some()
+        {
+            self.hosting
+                .popped_out
+                .borrow_mut()
+                .insert(panel.panel_id(), panel);
+        }
+    }
+
+    /// Opens satellites and points them at this workspace's panels, if this
+    /// workspace is the one its window displays.
+    pub(crate) fn sync_satellites(&mut self, cx: &mut Context<Self>) {
+        if !self.owns_window_chrome() {
+            return;
+        }
+        let layout = self.hosting.layout.clone();
+        let mut layout = layout.borrow_mut();
+        let mut activated_satellite = false;
+        for surface in &mut layout.surfaces {
+            let panel = self.popped_out_panel_for_key(&surface.key);
+            match &surface.state {
+                SatelliteState::Hidden if surface.visible && panel.is_some() => {
+                    surface.state = SatelliteState::Opening;
+                    activated_satellite |= surface.focus_on_open;
+                    let workspace = cx.entity();
+                    let key = surface.key.clone();
+                    // Opening a window draws it immediately, which reads the workspace.
+                    cx.defer(move |cx| open_satellite(workspace, key, cx));
+                }
+                SatelliteState::Shown(satellite) => {
+                    let window = satellite.window;
+                    let content = panel.and_then(|panel| self.satellite_content(panel, cx));
+                    cx.defer(move |cx| {
+                        window
+                            .update(cx, |satellite, window, cx| {
+                                satellite.set_content(content, window, cx)
+                            })
+                            .log_err();
+                    });
+                }
+                SatelliteState::Hidden | SatelliteState::Opening => {}
+            }
+        }
+        layout.activated_satellite |= activated_satellite;
+    }
+
+    fn satellite_content(
+        &self,
+        panel: Arc<dyn PanelHandle>,
+        cx: &mut Context<Self>,
+    ) -> Option<NewContent> {
+        Some(NewContent {
+            view_lister: self.view_lister(panel.as_ref())?,
+            workspace: cx.entity(),
+            panel,
+        })
     }
 
     /// Returns a popped out panel to its dock and opens it there.
@@ -352,22 +571,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor_window) = self
-            .hosting
-            .panels
-            .get(&panel_id)
-            .map(|hosted| hosted.editor_window)
-        else {
+        if let Some(key) = self.popped_out_key(panel_id) {
+            self.dock_surface(key, window, cx);
+        }
+    }
+
+    fn dock_surface(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor_window) = self.hosting.layout.borrow().editor_window else {
             return;
         };
         if window.window_handle() != editor_window {
             let workspace = cx.weak_entity();
+            let key = key.to_string();
             cx.defer(move |cx| {
                 editor_window
                     .update(cx, |_, window, cx| {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.dock_panel_by_id(panel_id, window, cx)
-                        })
+                        workspace
+                            .update(cx, |workspace, cx| workspace.dock_surface(&key, window, cx))
                     })
                     .and_then(|result| result)
                     .log_err();
@@ -375,34 +595,46 @@ impl Workspace {
             return;
         }
 
-        let Some(hosted) = self.hosting.panels.remove(&panel_id) else {
-            return;
+        let surface = {
+            let mut layout = self.hosting.layout.borrow_mut();
+            let Some(index) = layout
+                .surfaces
+                .iter()
+                .position(|surface| surface.key == key)
+            else {
+                return;
+            };
+            layout.surfaces.remove(index)
         };
-        self.hosting.popped_out.borrow_mut().remove(&panel_id);
-        pin_views(&hosted.panel, &hosted.view_lister, editor_window, cx);
-        if let SatelliteState::Shown(satellite) = hosted.state {
+        let panel = self.popped_out_panel_for_key(&surface.key);
+        self.sync_hosted_panels(window, cx);
+        if let SatelliteState::Shown(satellite) = surface.state {
             satellite
                 .window
                 .update(cx, |_, window, _| window.remove_window())
                 .log_err();
         }
 
-        for dock in self.all_docks() {
-            dock.update(cx, |dock, cx| {
-                if let Some(index) = dock.panel_index_for_id(panel_id) {
-                    dock.activate_panel(index, window, cx);
-                    dock.set_open(true, window, cx);
-                }
-            });
+        if let Some(panel) = panel {
+            for dock in self.all_docks() {
+                dock.update(cx, |dock, cx| {
+                    if let Some(index) = dock.panel_index_for_id(panel.panel_id()) {
+                        dock.activate_panel(index, window, cx);
+                        dock.set_open(true, window, cx);
+                    }
+                });
+            }
+            window.activate_window();
+            panel.activation_focus_handle(cx).focus(window, cx);
         }
-        window.activate_window();
-        hosted.panel.activation_focus_handle(cx).focus(window, cx);
+        self.save_hosting(cx);
         self.serialize_workspace(window, cx);
         cx.notify();
     }
 
     /// Opens the panel's satellite if it is hidden, and if `focus` is set brings
-    /// it forward. Does nothing for a docked panel.
+    /// it forward. Does nothing for a docked panel, or in a workspace that is not
+    /// displayed, whose panels have no satellite to appear in.
     pub(crate) fn show_hosted_panel(
         &mut self,
         panel_id: EntityId,
@@ -410,38 +642,49 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hosted) = self.hosting.panels.get_mut(&panel_id) else {
+        let Some(panel) = self.hosting.popped_out.borrow().get(&panel_id).cloned() else {
             return;
         };
-        match &hosted.state {
-            SatelliteState::Opening => {
-                self.hosting.activated_satellite = true;
-            }
-            SatelliteState::Hidden => {
-                hosted.state = SatelliteState::Opening;
-                self.hosting.activated_satellite = true;
-                let workspace = cx.entity();
-                // Opening a window draws it immediately, which reads the workspace.
-                cx.defer(move |cx| open_satellite(workspace, panel_id, cx));
-            }
-            SatelliteState::Shown(satellite) => {
-                if !focus {
-                    return;
+        if !self.owns_window_chrome() {
+            return;
+        }
+        let layout = self.hosting.layout.clone();
+        let became_visible = {
+            let mut layout = layout.borrow_mut();
+            let mut brought_forward = false;
+            let Some(surface) = layout.surface_mut(panel.panel_key()) else {
+                return;
+            };
+            let became_visible = !std::mem::replace(&mut surface.visible, true);
+            match &surface.state {
+                SatelliteState::Hidden => surface.focus_on_open = focus,
+                SatelliteState::Opening => {
+                    surface.focus_on_open |= focus;
+                    brought_forward = focus;
                 }
-                self.hosting.activated_satellite = true;
-                let focus_handle = hosted.panel.activation_focus_handle(cx);
-                let satellite = satellite.window;
-                // Deferred because the caller may be running in the editor
-                // window on behalf of the satellite, which is then busy.
-                cx.defer(move |cx| {
-                    satellite
-                        .update(cx, |_, window, cx| {
-                            window.activate_window();
-                            window.focus(&focus_handle, cx);
-                        })
-                        .log_err();
-                });
+                SatelliteState::Shown(satellite) if focus => {
+                    brought_forward = true;
+                    let focus_handle = panel.activation_focus_handle(cx);
+                    let satellite = satellite.window;
+                    // Deferred because the caller may be running in the editor
+                    // window on behalf of the satellite, which is then busy.
+                    cx.defer(move |cx| {
+                        satellite
+                            .update(cx, |_, window, cx| {
+                                window.activate_window();
+                                window.focus(&focus_handle, cx);
+                            })
+                            .log_err();
+                    });
+                }
+                SatelliteState::Shown(_) => {}
             }
+            layout.activated_satellite |= brought_forward;
+            became_visible
+        };
+        self.sync_satellites(cx);
+        if became_visible {
+            self.save_hosting(cx);
         }
     }
 
@@ -452,49 +695,73 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hosted) = self.hosting.panels.get_mut(&panel_id) else {
+        let Some(key) = self.popped_out_key(panel_id) else {
             return;
         };
-        match std::mem::replace(&mut hosted.state, SatelliteState::Hidden) {
-            SatelliteState::Shown(satellite) => {
-                update_window_maybe_current(satellite.window.into(), window, cx, |window, _| {
-                    window.remove_window()
-                });
-                self.satellite_closed(panel_id, cx);
-            }
-            SatelliteState::Hidden | SatelliteState::Opening => {}
+        if !self.owns_window_chrome() {
+            return;
         }
-    }
-
-    /// Closes every satellite of this workspace, for when it leaves its window.
-    pub(crate) fn close_satellites(&mut self, cx: &mut Context<Self>) {
-        let panel_ids = self.hosting.panels.keys().copied().collect::<Vec<_>>();
-        for panel_id in panel_ids {
-            let Some(hosted) = self.hosting.panels.get_mut(&panel_id) else {
-                continue;
+        let satellite = {
+            let mut layout = self.hosting.layout.borrow_mut();
+            let Some(surface) = layout.surface_mut(key) else {
+                return;
             };
-            if let SatelliteState::Shown(satellite) =
-                std::mem::replace(&mut hosted.state, SatelliteState::Hidden)
-            {
-                satellite
-                    .window
-                    .update(cx, |_, window, _| window.remove_window())
-                    .log_err();
-                self.satellite_closed(panel_id, cx);
+            surface.visible = false;
+            std::mem::replace(&mut surface.state, SatelliteState::Hidden)
+        };
+        if let SatelliteState::Shown(satellite) = satellite {
+            update_window_maybe_current(satellite.window.into(), window, cx, |window, _| {
+                window.remove_window()
+            });
+        }
+        self.save_hosting(cx);
+    }
+
+    /// Makes this workspace independent of the window it is being removed from,
+    /// which keeps its placement for the workspaces that stay.
+    pub(crate) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        let layout = std::mem::take(&mut self.hosting.layout);
+        let editor_window = layout.borrow().editor_window;
+        let panels = self.popped_out_panels();
+        self.hosting.popped_out.borrow_mut().clear();
+        let Some(editor_window) = editor_window else {
+            return;
+        };
+        for panel in panels {
+            if let Some(view_lister) = self.view_lister(panel.as_ref()) {
+                unpin_views(&panel, &view_lister, editor_window, cx);
             }
         }
     }
 
-    /// Drops all hosting state for a panel that is being removed altogether.
+    /// Drops all hosting state for a panel that is being removed altogether. The
+    /// window's placement is kept, in case the panel comes back.
     pub(crate) fn forget_hosted_panel(
         &mut self,
         panel_id: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hide_hosted_panel(panel_id, window, cx);
-        self.hosting.panels.remove(&panel_id);
-        self.hosting.popped_out.borrow_mut().remove(&panel_id);
+        let Some(panel) = self.hosting.popped_out.borrow_mut().remove(&panel_id) else {
+            return;
+        };
+        if let Some(view_lister) = self.view_lister(panel.as_ref()) {
+            unpin_views(&panel, &view_lister, window.window_handle(), cx);
+        }
+        if !self.owns_window_chrome() {
+            return;
+        }
+        let satellite = self
+            .hosting
+            .layout
+            .borrow_mut()
+            .surface_mut(panel.panel_key())
+            .map(|surface| std::mem::replace(&mut surface.state, SatelliteState::Hidden));
+        if let Some(SatelliteState::Shown(satellite)) = satellite {
+            update_window_maybe_current(satellite.window.into(), window, cx, |window, _| {
+                window.remove_window()
+            });
+        }
     }
 
     /// Whether the user is in the panel's satellite, with the panel focused.
@@ -504,14 +771,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some(hosted) = self.hosting.panels.get(&panel_id) else {
+        let Some(panel) = self.hosting.popped_out.borrow().get(&panel_id).cloned() else {
             return false;
         };
-        let SatelliteState::Shown(satellite) = &hosted.state else {
-            return false;
+        let satellite = match self
+            .hosting
+            .layout
+            .borrow()
+            .surface(panel.panel_key())
+            .map(|surface| &surface.state)
+        {
+            Some(SatelliteState::Shown(satellite)) => satellite.window,
+            _ => return false,
         };
-        let focus_handle = hosted.panel.panel_focus_handle(cx);
-        update_window_maybe_current(satellite.window.into(), window, cx, |window, cx| {
+        let focus_handle = panel.panel_focus_handle(cx);
+        update_window_maybe_current(satellite.into(), window, cx, |window, cx| {
             window.is_window_active() && focus_handle.contains_focused(window, cx)
         })
         .unwrap_or(false)
@@ -528,30 +802,32 @@ impl Workspace {
     }
 
     /// The modal layer of the satellite `window`, or else the workspace's own.
-    pub(crate) fn modal_layer_for(&self, window: &Window) -> &Entity<ModalLayer> {
-        self.satellite_for(window.window_handle())
+    pub(crate) fn modal_layer_for(&self, window: &Window) -> Entity<ModalLayer> {
+        self.hosting
+            .layout
+            .borrow()
+            .satellite_for(window.window_handle())
             .map_or(&self.modal_layer, |satellite| &satellite.modal_layer)
+            .clone()
     }
 
     /// The toast layer of the satellite the user is in, or else the workspace's own.
-    pub(crate) fn active_toast_layer(&self, cx: &App) -> &Entity<ToastLayer> {
+    pub(crate) fn active_toast_layer(&self, cx: &App) -> Entity<ToastLayer> {
+        let layout = self.hosting.layout.borrow();
         cx.active_window()
-            .and_then(|window| self.satellite_for(window))
+            .and_then(|window| layout.satellite_for(window))
             .map_or(&self.toast_layer, |satellite| &satellite.toast_layer)
+            .clone()
     }
 
-    fn satellite_for(&self, window: AnyWindowHandle) -> Option<&Satellite> {
-        self.hosting
-            .panels
-            .values()
-            .find_map(|hosted| match &hosted.state {
-                SatelliteState::Shown(satellite)
-                    if satellite.window.window_id() == window.window_id() =>
-                {
-                    Some(satellite)
-                }
-                _ => None,
-            })
+    fn save_hosting(&self, cx: &mut Context<Self>) {
+        if let Some(multi_workspace) = self.multi_workspace().cloned() {
+            cx.defer(move |cx| {
+                multi_workspace
+                    .update(cx, |multi_workspace, cx| multi_workspace.serialize(cx))
+                    .log_err();
+            });
+        }
     }
 
     fn panel_to_pop_out(&self, window: &Window, cx: &App) -> Option<EntityId> {
@@ -568,111 +844,6 @@ impl Workspace {
             .or_else(|| visible.clone().next())
             .map(|panel| panel.panel_id())
     }
-
-    fn satellite_opened(
-        &mut self,
-        panel_id: EntityId,
-        panel: &Arc<dyn PanelHandle>,
-        view_lister: &ViewLister,
-        editor_window: AnyWindowHandle,
-        window: anyhow::Result<WindowHandle<SatelliteWindow>>,
-        cx: &mut Context<Self>,
-    ) {
-        let opening = self
-            .hosting
-            .panels
-            .get(&panel_id)
-            .is_some_and(|hosted| matches!(hosted.state, SatelliteState::Opening));
-        let satellite = window.and_then(|window| {
-            let view = window.entity(cx)?;
-            Ok((window, view))
-        });
-        match satellite {
-            Ok((window, view)) if opening => {
-                let view_id = view.entity_id();
-                let release_subscription = cx.observe_release(&view, move |workspace, _, cx| {
-                    let Some(hosted) = workspace.hosting.panels.get_mut(&panel_id) else {
-                        return;
-                    };
-                    if let SatelliteState::Shown(satellite) = &hosted.state
-                        && satellite.view_id == view_id
-                    {
-                        hosted.state = SatelliteState::Hidden;
-                        workspace.satellite_closed(panel_id, cx);
-                    }
-                });
-                let view = view.read(cx);
-                let satellite = Satellite {
-                    window,
-                    view_id,
-                    modal_layer: view.modal_layer.clone(),
-                    toast_layer: view.toast_layer.clone(),
-                    _release_subscription: release_subscription,
-                };
-                if let Some(hosted) = self.hosting.panels.get_mut(&panel_id) {
-                    hosted.state = SatelliteState::Shown(satellite);
-                }
-            }
-            Ok((window, _)) => {
-                // Hidden or docked while the window was opening. Opening it pinned
-                // the views to it, so give them back.
-                window
-                    .update(cx, |_, window, _| window.remove_window())
-                    .log_err();
-                if self.is_popped_out(panel_id) {
-                    self.satellite_closed(panel_id, cx);
-                } else {
-                    pin_views(panel, view_lister, editor_window, cx);
-                }
-            }
-            Err(error) => {
-                log::error!("failed to open a panel window: {error:#}");
-                // Docked is the fallback when a panel cannot be hosted.
-                let Some(editor_window) = self
-                    .hosting
-                    .panels
-                    .get(&panel_id)
-                    .map(|hosted| hosted.editor_window)
-                else {
-                    return;
-                };
-                let workspace = cx.weak_entity();
-                cx.defer(move |cx| {
-                    editor_window
-                        .update(cx, |_, window, cx| {
-                            workspace.update(cx, |workspace, cx| {
-                                workspace.dock_panel_by_id(panel_id, window, cx)
-                            })
-                        })
-                        .and_then(|result| result)
-                        .log_err();
-                });
-            }
-        }
-    }
-
-    fn satellite_closed(&mut self, panel_id: EntityId, cx: &mut Context<Self>) {
-        let workspace = cx.weak_entity();
-        cx.defer(move |cx| {
-            let Some(workspace) = workspace.upgrade() else {
-                return;
-            };
-            let Some(hosted) = workspace.read(cx).hosting.panels.get(&panel_id) else {
-                return;
-            };
-            if !matches!(hosted.state, SatelliteState::Hidden) {
-                return;
-            }
-            let editor_window = hosted.editor_window;
-            let panel = hosted.panel.clone();
-            let view_lister = hosted.view_lister.clone();
-            pin_views(&panel, &view_lister, editor_window, cx);
-            // The editor window is gone when the satellite closed along with it.
-            editor_window
-                .update(cx, |_, window, cx| panel.set_active(false, window, cx))
-                .ok();
-        });
-    }
 }
 
 fn view_ids(panel: &Arc<dyn PanelHandle>, view_lister: &ViewLister, cx: &App) -> Vec<EntityId> {
@@ -682,14 +853,14 @@ fn view_ids(panel: &Arc<dyn PanelHandle>, view_lister: &ViewLister, cx: &App) ->
 }
 
 // Panel entities are pinned as trees, so that what they create follows them.
-fn pin_views(
+fn unpin_views(
     panel: &Arc<dyn PanelHandle>,
     view_lister: &ViewLister,
-    window: AnyWindowHandle,
+    editor_window: AnyWindowHandle,
     cx: &mut App,
 ) {
     for entity_id in view_ids(panel, view_lister, cx) {
-        cx.pin_entity_tree(entity_id, window);
+        cx.unpin_entity_tree(entity_id, editor_window);
     }
 }
 
@@ -708,36 +879,77 @@ fn update_window_maybe_current<R>(
     }
 }
 
-fn open_satellite(workspace: Entity<Workspace>, panel_id: EntityId, cx: &mut App) {
-    let Some(hosted) = workspace.read(cx).hosting.panels.get(&panel_id) else {
+fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App) {
+    let layout = workspace.read(cx).hosting.layout.clone();
+    let (editor_window, saved_bounds, saved_display, focus) = {
+        let layout = layout.borrow();
+        let (Some(editor_window), Some(surface)) = (layout.editor_window, layout.surface(&key))
+        else {
+            return;
+        };
+        if !matches!(surface.state, SatelliteState::Opening) {
+            return;
+        }
+        (
+            editor_window,
+            surface.bounds,
+            surface.display,
+            surface.focus_on_open,
+        )
+    };
+
+    // The displayed workspace may have changed since this was requested.
+    let Some(multi_workspace) = workspace.read(cx).multi_workspace().cloned() else {
         return;
     };
-    if !matches!(hosted.state, SatelliteState::Opening) {
+    let Some(workspace) = multi_workspace
+        .upgrade()
+        .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
+    else {
         return;
-    }
-    let panel = hosted.panel.clone();
-    let view_lister = hosted.view_lister.clone();
-    let editor_window = hosted.editor_window;
-    let bounds = hosted.bounds.clone();
-    let build_window_options = workspace.read(cx).app_state().build_window_options;
+    };
+    let content = workspace.update(cx, |workspace, cx| {
+        workspace
+            .popped_out_panel_for_key(&key)
+            .and_then(|panel| workspace.satellite_content(panel, cx))
+    });
+    let Some(content) = content else {
+        if let Some(surface) = layout.borrow_mut().surface_mut(&key) {
+            surface.state = SatelliteState::Hidden;
+        }
+        return;
+    };
 
-    let Ok((window_bounds, default_width)) = editor_window.update(cx, |_, window, cx| {
+    let panel = content.panel.clone();
+    let Ok((viewport_size, default_width)) = editor_window.update(cx, |_, window, cx| {
         (window.viewport_size(), panel.default_size(window, cx))
     }) else {
         return;
     };
-    let mut options = build_window_options(None, cx);
-    let minimum_size = size(px(300.), px(240.));
-    options.window_bounds = Some(bounds.get().unwrap_or_else(|| {
-        WindowBounds::Windowed(Bounds::centered(
+    let display = saved_display.filter(|uuid| {
+        cx.displays()
+            .iter()
+            .any(|display| display.uuid().ok() == Some(*uuid))
+    });
+    let window_bounds = match saved_bounds {
+        Some(bounds) if display == saved_display => bounds,
+        // The saved position is on a display that is gone.
+        Some(bounds) => {
+            WindowBounds::Windowed(Bounds::centered(None, bounds.get_bounds().size, cx))
+        }
+        None => WindowBounds::Windowed(Bounds::centered(
             None,
-            size(default_width.max(px(480.)), window_bounds.height),
+            size(default_width.max(px(480.)), viewport_size.height),
             cx,
-        ))
-    }));
-    options.window_min_size = Some(minimum_size);
+        )),
+    };
+
+    let build_window_options = workspace.read(cx).app_state().build_window_options;
+    let mut options = build_window_options(display, cx);
+    options.window_bounds = Some(window_bounds);
+    options.window_min_size = Some(size(px(300.), px(240.)));
     options.kind = WindowKind::Normal;
-    options.focus = true;
+    options.focus = focus;
     options.show = true;
     options.owner = Some(editor_window);
     if let Some(titlebar) = options.titlebar.as_mut() {
@@ -745,61 +957,103 @@ fn open_satellite(workspace: Entity<Workspace>, panel_id: EntityId, cx: &mut App
     }
 
     let open_window = cx.open_window(options, {
-        let workspace = workspace.clone();
-        let panel = panel.clone();
-        let view_lister = view_lister.clone();
+        let layout = layout.clone();
+        let key = key.clone();
         move |window, cx| {
             let satellite = cx.new(|cx| {
-                SatelliteWindow::new(
-                    &workspace,
-                    editor_window,
-                    panel.clone(),
-                    view_lister.clone(),
-                    bounds,
-                    window,
-                    cx,
-                )
+                SatelliteWindow::new(layout.clone(), key, editor_window, focus, window, cx)
             });
-            window.on_unhandled_action({
-                let workspace = workspace.downgrade();
-                move |action, _, cx| {
-                    if forward_to_editor(&workspace, editor_window, action, cx) {
-                        cx.stop_propagation();
-                    }
+            satellite.update(cx, |satellite, cx| {
+                satellite.set_content(Some(content), window, cx)
+            });
+            window.on_unhandled_action(move |action, _, cx| {
+                if forward_to_editor(&layout, editor_window, action, cx) {
+                    cx.stop_propagation();
                 }
             });
-            panel.set_active(true, window, cx);
-            panel.activation_focus_handle(cx).focus(window, cx);
-            window.activate_window();
+            if focus {
+                window.activate_window();
+            }
             satellite
         }
     });
 
-    let workspace = workspace.downgrade();
     cx.spawn(async move |cx| {
         let window = open_window.await;
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.satellite_opened(
-                    panel_id,
-                    &panel,
-                    &view_lister,
-                    editor_window,
-                    window,
-                    cx,
-                )
-            })
-        })
-        .log_err();
+        cx.update(|cx| satellite_opened(&layout, &key, multi_workspace, window, cx));
     })
     .detach();
+}
+
+fn satellite_opened(
+    layout: &WindowHosting,
+    key: &str,
+    multi_workspace: WeakEntity<MultiWorkspace>,
+    window: anyhow::Result<WindowHandle<SatelliteWindow>>,
+    cx: &mut App,
+) {
+    let satellite = window.and_then(|window| {
+        let view = window.entity(cx)?;
+        Ok((window, view))
+    });
+    let editor_window = layout.borrow().editor_window;
+    let Some(editor_window) = editor_window else {
+        return;
+    };
+    match satellite {
+        Ok((window, view)) => {
+            let view = view.read(cx);
+            let satellite = Satellite {
+                window,
+                modal_layer: view.modal_layer.clone(),
+                toast_layer: view.toast_layer.clone(),
+            };
+            let shown = match layout.borrow_mut().surface_mut(key) {
+                Some(surface) if matches!(surface.state, SatelliteState::Opening) => {
+                    surface.state = SatelliteState::Shown(satellite);
+                    // Reopening it later must not take focus unprompted.
+                    surface.focus_on_open = false;
+                    true
+                }
+                _ => false,
+            };
+            if shown {
+                // The displayed workspace may have changed while it opened.
+                multi_workspace
+                    .update(cx, |multi_workspace, cx| {
+                        let workspace = multi_workspace.workspace().clone();
+                        workspace.update(cx, |workspace, cx| workspace.sync_satellites(cx));
+                    })
+                    .log_err();
+            } else {
+                // Hidden or docked while the window was opening.
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .log_err();
+            }
+        }
+        Err(error) => {
+            log::error!("failed to open a panel window: {error:#}");
+            // Docked is the fallback when a panel cannot be hosted.
+            editor_window
+                .update(cx, |_, window, cx| {
+                    multi_workspace.update(cx, |multi_workspace, cx| {
+                        let workspace = multi_workspace.workspace().clone();
+                        workspace
+                            .update(cx, |workspace, cx| workspace.dock_surface(key, window, cx));
+                    })
+                })
+                .and_then(|result| result)
+                .log_err();
+        }
+    }
 }
 
 /// Runs an action the satellite could not handle in the editor window, and
 /// brings that window forward. Returns false if the editor window cannot
 /// handle it either.
 fn forward_to_editor(
-    workspace: &WeakEntity<Workspace>,
+    layout: &WindowHosting,
     editor_window: AnyWindowHandle,
     action: &dyn Action,
     cx: &mut App,
@@ -810,23 +1064,16 @@ fn forward_to_editor(
         return false;
     }
     let action = action.boxed_clone();
-    let workspace = workspace.clone();
+    let layout = layout.clone();
     editor_window
         .update(cx, |_, window, cx| {
             if !window.is_action_available(action.as_ref(), cx) {
                 return false;
             }
-            workspace
-                .update(cx, |workspace, _| {
-                    workspace.hosting.activated_satellite = false
-                })
-                .log_err();
+            layout.borrow_mut().activated_satellite = false;
             window.dispatch_action(action, cx);
-            window.defer(cx, move |window, cx| {
-                let activated_satellite = workspace
-                    .read_with(cx, |workspace, _| workspace.hosting.activated_satellite)
-                    .unwrap_or(false);
-                if !activated_satellite {
+            window.defer(cx, move |window, _| {
+                if !layout.borrow().activated_satellite {
                     window.activate_window();
                 }
             });
@@ -835,27 +1082,42 @@ fn forward_to_editor(
         .unwrap_or(false)
 }
 
-/// The root view of a window that hosts a panel outside its editor window.
-pub struct SatelliteWindow {
+/// The panel a satellite is about to show.
+struct NewContent {
+    workspace: Entity<Workspace>,
+    panel: Arc<dyn PanelHandle>,
+    view_lister: ViewLister,
+}
+
+struct Content {
     workspace: WeakEntity<Workspace>,
-    editor_window: AnyWindowHandle,
     panel: Arc<dyn PanelHandle>,
     view_lister: ViewLister,
     pinned: HashSet<EntityId>,
-    bounds: Rc<Cell<Option<WindowBounds>>>,
+    _observation: Subscription,
+}
+
+/// The root view of a window that hosts a panel outside its editor window.
+pub struct SatelliteWindow {
+    layout: WindowHosting,
+    key: SharedString,
+    editor_window: AnyWindowHandle,
+    content: Option<Content>,
+    /// Kept while waiting for the displayed workspace to load its panel.
+    title: SharedString,
     modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
     focus_handle: FocusHandle,
-    _subscriptions: [Subscription; 3],
+    save_bounds: Task<()>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl SatelliteWindow {
     fn new(
-        workspace: &Entity<Workspace>,
+        layout: WindowHosting,
+        key: SharedString,
         editor_window: AnyWindowHandle,
-        panel: Arc<dyn PanelHandle>,
-        view_lister: ViewLister,
-        bounds: Rc<Cell<Option<WindowBounds>>>,
+        focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -863,10 +1125,8 @@ impl SatelliteWindow {
         cx.default_global::<SatelliteOwners>()
             .0
             .insert(window_id, editor_window);
-        cx.on_release(move |_, cx| {
-            cx.default_global::<SatelliteOwners>().0.remove(&window_id);
-        })
-        .detach();
+        cx.on_release(move |this, cx| this.released(window_id, cx))
+            .detach();
 
         let satellite = window.window_handle();
         let subscriptions = [
@@ -880,60 +1140,197 @@ impl SatelliteWindow {
                     });
                 }
             }),
-            cx.observe_release_in(workspace, window, |_, _, window, _| window.remove_window()),
-            cx.observe(workspace, |_, _, cx| cx.notify()),
+            cx.observe_window_bounds(window, |this, window, cx| this.bounds_changed(window, cx)),
         ];
 
-        let mut this = Self {
-            workspace: workspace.downgrade(),
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |this, cx| this.closed_by_user(cx))
+                .log_err();
+            true
+        });
+
+        let focus_handle = cx.focus_handle();
+        if focus {
+            focus_handle.focus(window, cx);
+        }
+        let this = Self {
+            layout,
+            key,
             editor_window,
-            panel,
-            view_lister,
-            pinned: HashSet::default(),
-            bounds,
+            content: None,
+            title: SharedString::default(),
             modal_layer: cx.new(|_| ModalLayer::new()),
             toast_layer: cx.new(|_| ToastLayer::new()),
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            save_bounds: Task::ready(()),
             _subscriptions: subscriptions,
         };
-        this.pin_new_views(window, cx);
+        this.record_bounds(window, cx);
         this
     }
 
+    fn set_content(
+        &mut self,
+        content: Option<NewContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .content
+            .as_ref()
+            .map(|content| content.panel.panel_id());
+        if current == content.as_ref().map(|content| content.panel.panel_id()) {
+            return;
+        }
+        if let Some(previous) = self.content.take() {
+            unpin_views(
+                &previous.panel,
+                &previous.view_lister,
+                self.editor_window,
+                cx,
+            );
+        }
+        if let Some(content) = content {
+            let panel = content.panel.clone();
+            self.title = panel.persistent_name().into();
+            self.content = Some(Content {
+                _observation: cx.observe(&content.workspace, |_, _, cx| cx.notify()),
+                workspace: content.workspace.downgrade(),
+                panel: content.panel,
+                view_lister: content.view_lister,
+                pinned: HashSet::default(),
+            });
+            self.pin_new_views(window, cx);
+            panel.set_active(true, window, cx);
+            panel.activation_focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn pin_new_views(&mut self, window: &Window, cx: &mut App) {
-        for entity_id in view_ids(&self.panel, &self.view_lister, cx) {
-            if self.pinned.insert(entity_id) {
+        let Some(content) = &mut self.content else {
+            return;
+        };
+        for entity_id in view_ids(&content.panel, &content.view_lister, cx) {
+            if content.pinned.insert(entity_id) {
                 cx.pin_entity_tree(entity_id, window.window_handle());
             }
         }
     }
 
-    fn move_to_dock(&mut self, _: &MovePanelToDock, _: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
+    /// Returns whether the bounds differ from the ones already recorded.
+    fn record_bounds(&self, window: &Window, cx: &App) -> bool {
+        let bounds = window.window_bounds();
+        let display = window.display(cx).and_then(|display| display.uuid().ok());
+        let mut layout = self.layout.borrow_mut();
+        let Some(surface) = layout.surface_mut(&self.key) else {
+            return false;
+        };
+        let changed = surface.bounds != Some(bounds) || surface.display != display;
+        surface.bounds = Some(bounds);
+        surface.display = display;
+        changed
+    }
+
+    fn bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.record_bounds(window, cx) {
+            return;
+        }
         let editor_window = self.editor_window;
-        let panel_id = self.panel.panel_id();
+        self.save_bounds = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(SAVE_BOUNDS_DEBOUNCE).await;
+            cx.update(|cx| save_placement(editor_window, cx));
+        });
+    }
+
+    /// Closing the satellite closes the panel. It stays popped out.
+    fn closed_by_user(&mut self, cx: &mut Context<Self>) {
+        if let Some(surface) = self.layout.borrow_mut().surface_mut(&self.key) {
+            surface.visible = false;
+            surface.state = SatelliteState::Hidden;
+        }
+        let editor_window = self.editor_window;
+        cx.defer(move |cx| save_placement(editor_window, cx));
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closed_by_user(cx);
+        window.remove_window();
+    }
+
+    fn released(&mut self, window_id: WindowId, cx: &mut App) {
+        cx.default_global::<SatelliteOwners>().0.remove(&window_id);
+        let still_hidden = {
+            let mut layout = self.layout.borrow_mut();
+            match layout.surface_mut(&self.key) {
+                Some(surface) => {
+                    if let SatelliteState::Shown(satellite) = &surface.state
+                        && satellite.window.window_id() == window_id
+                    {
+                        surface.state = SatelliteState::Hidden;
+                    }
+                    matches!(surface.state, SatelliteState::Hidden)
+                }
+                // Docked, where the panel is already in use again.
+                None => false,
+            }
+        };
+        let Some(content) = self.content.take() else {
+            return;
+        };
+        let editor_window = self.editor_window;
+        unpin_views(&content.panel, &content.view_lister, editor_window, cx);
+        if still_hidden {
+            cx.defer(move |cx| {
+                // The editor window is gone when the satellite closed along with it.
+                editor_window
+                    .update(cx, |_, window, cx| {
+                        content.panel.set_active(false, window, cx)
+                    })
+                    .ok();
+            });
+        }
+    }
+
+    fn move_to_dock(&mut self, _: &MovePanelToDock, _: &mut Window, cx: &mut Context<Self>) {
+        let editor_window = self.editor_window;
+        let key = self.key.clone();
         cx.defer(move |cx| {
             editor_window
-                .update(cx, |_, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.dock_panel_by_id(panel_id, window, cx)
-                    })
+                .update(cx, |root, window, cx| {
+                    let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() else {
+                        return;
+                    };
+                    let workspace = multi_workspace.read(cx).workspace().clone();
+                    workspace.update(cx, |workspace, cx| workspace.dock_surface(&key, window, cx));
                 })
-                .and_then(|result| result)
                 .log_err();
         });
+    }
+}
+
+fn save_placement(editor_window: AnyWindowHandle, cx: &mut App) {
+    if let Some(window) = editor_window.downcast::<MultiWorkspace>() {
+        // The editor window is gone if it is closing along with the satellite,
+        // having saved its placement already.
+        window
+            .update(cx, |multi_workspace, _, cx| multi_workspace.serialize(cx))
+            .ok();
     }
 }
 
 impl Render for SatelliteWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pin_new_views(window, cx);
-        self.bounds.set(Some(window.window_bounds()));
 
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let key_context = self
-            .workspace
-            .upgrade()
+            .content
+            .as_ref()
+            .and_then(|content| content.workspace.upgrade())
             .map(|workspace| workspace.read(cx).key_context(cx))
             .unwrap_or_default();
         let colors = cx.theme().colors();
@@ -949,7 +1346,7 @@ impl Render for SatelliteWindow {
             .border_color(colors.border)
             .bg(colors.title_bar_background)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .child(Label::new(self.panel.persistent_name()).size(LabelSize::Small))
+            .child(Label::new(self.title.clone()).size(LabelSize::Small))
             .child(
                 h_flex()
                     .gap_1()
@@ -966,7 +1363,7 @@ impl Render for SatelliteWindow {
                         IconButton::new("close-satellite", IconName::Close)
                             .icon_size(IconSize::Small)
                             .tooltip(Tooltip::text("Close Window"))
-                            .on_click(|_, window, _| window.remove_window()),
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             );
 
@@ -980,7 +1377,7 @@ impl Render for SatelliteWindow {
                 .text_color(colors.text)
                 .bg(colors.panel_background)
                 .on_action(cx.listener(Self::move_to_dock))
-                .on_action(|_: &CloseWindow, window, _| window.remove_window())
+                .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)))
                 .on_action(|sequence: &settings::ActionSequence, window, cx| {
                     for action in &sequence.0 {
                         window.dispatch_action(action.boxed_clone(), cx);
@@ -993,7 +1390,7 @@ impl Render for SatelliteWindow {
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(self.panel.to_any()),
+                        .children(self.content.as_ref().map(|content| content.panel.to_any())),
                 )
                 .child(self.modal_layer.clone())
                 .child(self.toast_layer.clone()),
@@ -1284,5 +1681,247 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(cx.windows().len(), 0);
+    }
+
+    impl Test {
+        async fn add_workspace(&self, cx: &mut TestAppContext) -> Entity<Workspace> {
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let workspace = self
+                .editor
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.retain_active_workspace(cx);
+                    multi_workspace.test_add_workspace(project, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            workspace
+        }
+
+        fn add_panel(
+            &self,
+            workspace: &Entity<Workspace>,
+            cx: &mut TestAppContext,
+        ) -> Entity<TestPanel> {
+            let panel = cx
+                .update_window(self.editor, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.register_hostable_panel::<TestPanel>();
+                        let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx));
+                        workspace.add_panel(panel.clone(), window, cx);
+                        panel
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            panel
+        }
+
+        fn activate(&self, workspace: &Entity<Workspace>, cx: &mut TestAppContext) {
+            self.editor
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(workspace.clone(), None, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn saved_placement(&self, cx: &mut TestAppContext) -> Vec<SerializedSatellite> {
+            self.editor
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .read_with(cx, |multi_workspace, _| {
+                    multi_workspace.serialized_satellites()
+                })
+                .unwrap()
+        }
+    }
+
+    fn pinned_window(
+        panel: &Entity<TestPanel>,
+        cx: &mut TestAppContext,
+    ) -> Option<AnyWindowHandle> {
+        cx.update(|cx| cx.pinned_window(panel.entity_id()))
+    }
+
+    #[gpui::test]
+    async fn test_satellite_follows_the_displayed_workspace(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+
+        let other = test.add_workspace(cx).await;
+        assert_eq!(
+            cx.windows().len(),
+            2,
+            "the satellite stays while panels load"
+        );
+        assert_eq!(pinned_window(&test.panel, cx), None);
+
+        let other_panel = test.add_panel(&other, cx);
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(pinned_window(&other_panel, cx), Some(satellite));
+        cx.read(|cx| {
+            let other = other.read(cx);
+            assert_eq!(other.satellite_window::<TestPanel>(), Some(satellite));
+            assert!(other.right_dock().read(cx).active_panel().is_none());
+            assert_eq!(
+                test.workspace.read(cx).satellite_window::<TestPanel>(),
+                None
+            );
+            assert!(other_panel.read(cx).active);
+        });
+
+        test.activate(&test.workspace, cx);
+        assert_eq!(test.satellite(cx), Some(satellite));
+        assert_eq!(pinned_window(&test.panel, cx), Some(satellite));
+        assert_eq!(pinned_window(&other_panel, cx), None);
+
+        // Docking applies to the window, so to every workspace in it.
+        test.dispatch(satellite, MovePanelToDock, cx);
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(pinned_window(&test.panel, cx), None);
+        test.activate(&other, cx);
+        cx.read(|cx| assert!(!other.read(cx).is_panel_popped_out::<TestPanel>()));
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_workspace_leaving_the_window_is_unpinned(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let other = test.add_workspace(cx).await;
+        let other_panel = test.add_panel(&other, cx);
+        test.activate(&test.workspace, cx);
+        let satellite = test.pop_out(cx);
+        test.activate(&other, cx);
+        assert_eq!(pinned_window(&other_panel, cx), Some(satellite));
+
+        let removed = test
+            .editor
+            .downcast::<MultiWorkspace>()
+            .unwrap()
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove(
+                    [other.clone()],
+                    crate::multi_workspace::RemovalIntent::CloseProject,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(removed);
+        cx.run_until_parked();
+
+        assert_eq!(pinned_window(&other_panel, cx), None);
+        cx.read(|cx| assert!(!other.read(cx).is_panel_popped_out::<TestPanel>()));
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!test.saved_placement(cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_placement_is_restored(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+        cx.simulate_window_resize(satellite, size(px(640.), px(500.)));
+        cx.executor().advance_clock(SAVE_BOUNDS_DEBOUNCE);
+        cx.run_until_parked();
+        let saved = test.saved_placement(cx);
+        let saved: Vec<SerializedSatellite> =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+
+        // Closing the editor window keeps the placement.
+        VisualTestContext::from_window(test.editor, cx).update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 0);
+        assert!(saved[0].visible);
+
+        for panel_loaded_first in [false, true] {
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            let workspace = window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap();
+            let restored = Test {
+                workspace: workspace.clone(),
+                panel: test.panel.clone(),
+                editor: window.into(),
+                action_windows: Default::default(),
+            };
+            let restore = |cx: &mut TestAppContext| {
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.restore_satellites(&saved, window, cx)
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            };
+            let panel = if panel_loaded_first {
+                let panel = restored.add_panel(&workspace, cx);
+                restore(cx);
+                panel
+            } else {
+                restore(cx);
+                assert_eq!(cx.windows().len(), 1);
+                restored.add_panel(&workspace, cx)
+            };
+
+            let satellite = restored.satellite(cx).expect("the satellite should reopen");
+            assert_eq!(pinned_window(&panel, cx), Some(satellite));
+            cx.update_window(satellite, |_, window, _| {
+                assert_eq!(window.viewport_size(), size(px(640.), px(500.)));
+            })
+            .unwrap();
+            cx.update_window(satellite, |_, window, _| window.remove_window())
+                .unwrap();
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_window_manager_close_hides_and_is_remembered(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+
+        assert!(VisualTestContext::from_window(satellite, cx).simulate_close());
+        // The platform closes the window once allowed to.
+        cx.update_window(satellite, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 1);
+        cx.read(|cx| assert!(!test.panel.read(cx).active));
+        let saved = test.saved_placement(cx);
+        assert!(!saved[0].visible);
+
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.restore_satellites(&saved, window, cx)
+            })
+            .unwrap();
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let restored = Test {
+            workspace: workspace.clone(),
+            panel: test.panel.clone(),
+            editor: window.into(),
+            action_windows: Default::default(),
+        };
+        restored.add_panel(&workspace, cx);
+        assert_eq!(cx.windows().len(), 2, "only the two editor windows");
+        cx.read(|cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.is_panel_popped_out::<TestPanel>());
+            assert!(workspace.right_dock().read(cx).active_panel().is_none());
+        });
     }
 }

@@ -2,6 +2,7 @@ use super::{SerializedAxis, SerializedWindowBounds};
 use crate::{
     Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId, item::ItemHandle,
     multi_workspace::SerializedProjectGroupState, path_list::PathList,
+    persistence::WindowBoundsJson,
 };
 use anyhow::{Context, Result};
 use async_recursion::async_recursion;
@@ -107,6 +108,20 @@ pub struct MultiWorkspaceState {
     pub project_groups: Vec<SerializedProjectGroup>,
     #[serde(default)]
     pub sidebar_state: Option<String>,
+    #[serde(default)]
+    pub satellites: Vec<SerializedSatellite>,
+}
+
+/// A window of panels popped out of an editor window.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializedSatellite {
+    /// Panel keys, in order. Only one per satellite for now.
+    pub panels: Vec<String>,
+    pub visible: bool,
+    #[serde(default)]
+    pub bounds: Option<WindowBoundsJson>,
+    #[serde(default)]
+    pub display: Option<uuid::Uuid>,
 }
 
 /// The serialized state of a single MultiWorkspace window from a previous session:

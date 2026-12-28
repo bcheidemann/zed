@@ -2999,6 +2999,7 @@ impl Workspace {
                     })
                 });
 
+        self.hold_back_hosted_panel(Arc::new(panel.clone()));
         dock.update(cx, |dock, cx| {
             let index = dock.add_panel(panel.clone(), self.weak_self.clone(), window, cx);
             if let Some(size_state) = persisted_size_state {
@@ -3006,6 +3007,7 @@ impl Workspace {
             }
             index
         });
+        self.sync_satellites(cx);
 
         cx.emit(Event::PanelAdded(any_panel));
     }
@@ -3038,12 +3040,14 @@ impl Workspace {
         self.multi_workspace.as_ref()
     }
 
-    pub fn set_multi_workspace(
+    pub(crate) fn set_multi_workspace(
         &mut self,
         multi_workspace: WeakEntity<MultiWorkspace>,
         active_workspace_id: Rc<Cell<EntityId>>,
+        hosting: hosting::WindowHosting,
         cx: &mut App,
     ) {
+        self.hosting.layout = hosting;
         self.status_bar.update(cx, |status_bar, cx| {
             status_bar.set_multi_workspace(multi_workspace.clone(), cx);
         });
@@ -5029,8 +5033,9 @@ impl Workspace {
     ) -> Option<Arc<dyn PanelHandle>> {
         let popped_out = self
             .popped_out_panels()
+            .into_iter()
             .find(|panel| panel.remote_id() == Some(panel_id));
-        if let Some(popped_out) = popped_out.cloned() {
+        if let Some(popped_out) = popped_out {
             self.show_hosted_panel(popped_out.panel_id(), true, window, cx);
             return Some(popped_out);
         }
@@ -9139,7 +9144,6 @@ impl Workspace {
 
     pub fn toggle_status_toast<V: ToastView>(&mut self, entity: Entity<V>, cx: &mut App) {
         self.active_toast_layer(cx)
-            .clone()
             .update(cx, |toast_layer, cx| toast_layer.toggle_toast(cx, entity))
     }
 
@@ -11216,6 +11220,7 @@ pub async fn apply_restored_multiworkspace_state(
         sidebar_open,
         project_groups,
         sidebar_state,
+        satellites,
         ..
     } = state;
 
@@ -11262,6 +11267,14 @@ pub async fn apply_restored_multiworkspace_state(
         window_handle
             .update(cx, |multi_workspace, _, cx| {
                 multi_workspace.restore_open_sidebar(cx);
+            })
+            .ok();
+    }
+
+    if !satellites.is_empty() {
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.restore_satellites(satellites, window, cx);
             })
             .ok();
     }

@@ -15441,7 +15441,18 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
-        assert_thread_views_are_in(&panel, editor_window, &mut cx);
+        cx.cx.update(|cx| {
+            let message_editor = thread_view.read(cx).message_editor.clone();
+            for entity_id in [
+                panel.entity_id(),
+                thread_view.entity_id(),
+                message_editor.entity_id(),
+            ] {
+                assert_eq!(cx.pinned_window(entity_id), None);
+                let current_window = cx.with_window(entity_id, |window, _| window.window_handle());
+                assert_eq!(current_window, Some(editor_window));
+            }
+        });
         assert!(message_editor_focused(&panel, editor_window, &mut cx));
         check(&mut cx, ThreadStatus::Idle);
     }
@@ -15531,6 +15542,58 @@ mod tests {
             let view = panel.read(cx).terminals[&terminal_id].view.clone();
             assert_eq!(cx.pinned_window(view.entity_id()), Some(satellite));
         });
+    }
+
+    #[gpui::test]
+    async fn test_satellite_follows_project_and_hidden_thread_keeps_running(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel_a, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel_a, connection.clone(), &mut cx);
+        send_message(&panel_a, &mut cx);
+        let editor_window = cx.update(|window, _| window.window_handle());
+        let session_id = active_session_id(&panel_a, &cx);
+        let thread_view = panel_a.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        let (workspace_a, satellite) = pop_out_agent_panel(&mut cx);
+        let multi_workspace = editor_window.downcast::<MultiWorkspace>().unwrap();
+
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        let project_b = Project::test(fs, [], &mut cx.cx).await;
+        let workspace_b = multi_workspace
+            .update(&mut cx.cx, |multi_workspace, window, cx| {
+                multi_workspace.retain_active_workspace(cx);
+                multi_workspace.test_add_workspace(project_b, window, cx)
+            })
+            .unwrap();
+        let panel_b = workspace_b.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert_eq!(cx.pinned_window(panel_b.entity_id()), Some(satellite));
+            assert_eq!(cx.pinned_window(panel_a.entity_id()), None);
+            assert_eq!(cx.pinned_window(thread_view.entity_id()), None);
+            assert!(!AgentPanel::is_visible(&workspace_a, cx));
+            assert!(AgentPanel::is_visible(&workspace_b, cx));
+        });
+        connection.end_turn(session_id, acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        thread_view.read_with(&cx, |view, cx| {
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Idle);
+        });
+
+        multi_workspace
+            .update(&mut cx.cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(workspace_a.clone(), None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_thread_views_are_in(&panel_a, satellite, &mut cx);
+        cx.update(|_, cx| assert_eq!(cx.pinned_window(panel_b.entity_id()), None));
     }
 
     fn activate_satellite_and_review(
