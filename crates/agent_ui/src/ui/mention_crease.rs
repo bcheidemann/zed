@@ -15,6 +15,7 @@ use ui::{ButtonLike, TintColor, Tooltip, prelude::*, utils::replace_control_char
 use workspace::{OpenOptions, Workspace};
 
 use crate::open_abs_path_at_point;
+use util::ResultExt as _;
 
 #[derive(IntoElement)]
 pub struct MentionCrease {
@@ -158,64 +159,64 @@ fn open_mention_uri(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(workspace) = workspace.upgrade() else {
-        return;
-    };
-
-    workspace.update(cx, |workspace, cx| match mention_uri {
-        MentionUri::File { abs_path } => {
-            open_abs_path_at_point(workspace, abs_path, None, window, cx);
-        }
-        MentionUri::Symbol {
-            abs_path,
-            line_range,
-            ..
-        } => {
-            open_abs_path_at_point(
-                workspace,
-                abs_path,
-                Some(Point::new(*line_range.start(), 0)),
-                window,
-                cx,
-            );
-        }
-        MentionUri::Selection {
-            abs_path: Some(abs_path),
-            line_range,
-            column,
-        } => {
-            open_abs_path_at_point(
-                workspace,
-                abs_path,
-                Some(Point::new(*line_range.start(), column.unwrap_or(0))),
-                window,
-                cx,
-            );
-        }
-        MentionUri::Directory { abs_path } => {
-            reveal_in_project_panel(workspace, abs_path, cx);
-        }
-        MentionUri::Thread { id, name } => {
-            open_thread(workspace, id, name, window, cx);
-        }
-        MentionUri::Skill {
-            skill_file_path, ..
-        } => {
-            open_skill_file(workspace, skill_file_path, window, cx);
-        }
-        MentionUri::Rule { name, .. } => {
-            open_migrated_rule(workspace, &name, window, cx);
-        }
-        MentionUri::Fetch { url } => {
-            cx.open_url(url.as_str());
-        }
-        MentionUri::PastedImage { .. }
-        | MentionUri::Selection { abs_path: None, .. }
-        | MentionUri::Diagnostics { .. }
-        | MentionUri::TerminalSelection { .. }
-        | MentionUri::GitDiff { .. }
-        | MentionUri::MergeConflict { .. } => {}
-    });
+    let opened =
+        workspace::reveal_in_editor_window(workspace, window, cx, |workspace, window, cx| {
+            match mention_uri {
+                MentionUri::File { abs_path } => {
+                    open_abs_path_at_point(workspace, abs_path, None, window, cx);
+                }
+                MentionUri::Symbol {
+                    abs_path,
+                    line_range,
+                    ..
+                } => {
+                    open_abs_path_at_point(
+                        workspace,
+                        abs_path,
+                        Some(Point::new(*line_range.start(), 0)),
+                        window,
+                        cx,
+                    );
+                }
+                MentionUri::Selection {
+                    abs_path: Some(abs_path),
+                    line_range,
+                    column,
+                } => {
+                    open_abs_path_at_point(
+                        workspace,
+                        abs_path,
+                        Some(Point::new(*line_range.start(), column.unwrap_or(0))),
+                        window,
+                        cx,
+                    );
+                }
+                MentionUri::Directory { abs_path } => {
+                    reveal_in_project_panel(workspace, abs_path, cx);
+                }
+                MentionUri::Thread { id, name } => {
+                    open_thread(workspace, id, name, window, cx);
+                }
+                MentionUri::Skill {
+                    skill_file_path, ..
+                } => {
+                    open_skill_file(workspace, skill_file_path, window, cx);
+                }
+                MentionUri::Rule { name, .. } => {
+                    open_migrated_rule(workspace, &name, window, cx);
+                }
+                MentionUri::Fetch { url } => {
+                    cx.open_url(url.as_str());
+                }
+                MentionUri::PastedImage { .. }
+                | MentionUri::Selection { abs_path: None, .. }
+                | MentionUri::Diagnostics { .. }
+                | MentionUri::TerminalSelection { .. }
+                | MentionUri::GitDiff { .. }
+                | MentionUri::MergeConflict { .. } => {}
+            }
+        });
+    opened.log_err();
 }
 
 /// Notify the user that rules became skills and open the skill the rule was
@@ -264,9 +265,11 @@ pub(crate) fn open_migrated_rule(
             return Ok(()); // No readable migrated skill: do nothing.
         };
         let title = skill_content_buffer_title(&skill_file_path);
-        workspace.update_in(cx, |workspace, window, cx| {
-            open_read_only_markdown_buffer(workspace, title, content, window, cx);
-        })
+        cx.update(|window, cx| {
+            workspace::update_in_editor_window(&workspace, window, cx, |workspace, window, cx| {
+                open_read_only_markdown_buffer(workspace, title, content, window, cx);
+            })
+        })?
     })
     .detach_and_log_err(cx);
 }
@@ -393,4 +396,8 @@ fn open_thread(
             panel.open_thread(id, None, Some(name.into()), window, cx);
         }
     });
+
+    if workspace.is_panel_popped_out::<AgentPanel>() {
+        workspace.focus_panel::<AgentPanel>(window, cx);
+    }
 }

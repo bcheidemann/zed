@@ -40,11 +40,12 @@ actions!(
 ///
 /// Opt in with [`Workspace::register_hostable_panel`].
 pub trait Hostable: Panel {
-    /// The entities, other than the panel itself, that own window-bound state:
-    /// subscriptions, focus listeners, observers or tasks spawned with
-    /// `spawn_in`. Include hidden views. This is queried again while the panel
-    /// is hosted, so views created later are picked up.
-    fn view_entities(&self, cx: &App) -> Vec<EntityId>;
+    /// Views of the panel that it did not create itself. The panel and every
+    /// entity it created, directly or indirectly, move with it already. This is
+    /// queried again while the panel is hosted.
+    fn view_entities(&self, _cx: &App) -> Vec<EntityId> {
+        Vec::new()
+    }
 }
 
 /// The panels that currently live outside their dock, shared with the docks.
@@ -94,6 +95,85 @@ pub fn editor_window_for(window: AnyWindowHandle, cx: &App) -> AnyWindowHandle {
     cx.try_global::<SatelliteOwners>()
         .and_then(|owners| owners.0.get(&window.window_id()).copied())
         .unwrap_or(window)
+}
+
+/// Runs `update` against the editor window, whichever window the caller is in.
+pub fn in_editor_window<R>(
+    window: &mut Window,
+    cx: &mut App,
+    update: impl FnOnce(&mut Window, &mut App) -> R,
+) -> anyhow::Result<R> {
+    let editor_window = editor_window_for(window.window_handle(), cx);
+    if editor_window == window.window_handle() {
+        Ok(update(window, cx))
+    } else {
+        editor_window.update(cx, |_, window, cx| update(window, cx))
+    }
+}
+
+/// [`update_in_editor_window`], also bringing the editor window forward so that
+/// the user sees what was opened there.
+pub fn reveal_in_editor_window<R>(
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+    update: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+) -> anyhow::Result<R> {
+    let from_satellite = editor_window_for(window.window_handle(), cx) != window.window_handle();
+    update_in_editor_window(workspace, window, cx, |workspace, window, cx| {
+        if from_satellite {
+            window.activate_window();
+        }
+        update(workspace, window, cx)
+    })
+}
+
+/// Runs `update` in the window that shows `view`. A view in a satellite is often
+/// driven from the editor window, where focusing it or opening its menus would
+/// do nothing. Runs immediately unless that takes another window.
+pub fn update_where_hosted(
+    view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+    update: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let satellite = cx.pinned_window(view).filter(|pinned| {
+        *pinned != window.window_handle() && editor_window_for(*pinned, cx) != *pinned
+    });
+    let Some(satellite) = satellite else {
+        update(window, cx);
+        return;
+    };
+    cx.defer(move |cx| {
+        satellite
+            .update(cx, |_, window, cx| update(window, cx))
+            .log_err();
+    });
+}
+
+/// Focuses `focus_handle` in the window that shows `view`.
+pub fn focus_where_hosted(
+    focus_handle: &FocusHandle,
+    view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let focus_handle = focus_handle.clone();
+    update_where_hosted(view, window, cx, move |window, cx| {
+        focus_handle.focus(window, cx)
+    });
+}
+
+/// Whether the user is in `window`, its editor window or one of that window's
+/// satellites. Satellites stay with their editor, so both are on screen.
+pub fn is_editor_or_satellite_active(window: &Window, cx: &App) -> bool {
+    window.is_window_active()
+        || cx.try_global::<SatelliteOwners>().is_some_and(|owners| {
+            !owners.0.is_empty()
+                && cx.active_window().is_some_and(|active| {
+                    editor_window_for(active, cx) == editor_window_for(window.window_handle(), cx)
+                })
+        })
 }
 
 /// Updates the workspace with the editor window, whichever window the caller is
@@ -183,6 +263,19 @@ impl Workspace {
         match &self.hosting.panels.get(&panel_id)?.state {
             SatelliteState::Shown(satellite) => Some(satellite.window.into()),
             SatelliteState::Hidden | SatelliteState::Opening => None,
+        }
+    }
+
+    /// Views watching for what the user can see observe the `MultiWorkspace`,
+    /// but those in a satellite do not learn that the editor window was activated.
+    pub(crate) fn notify_hosted_panels_of_activation(&mut self, cx: &mut Context<Self>) {
+        if self.hosting.panels.is_empty() {
+            return;
+        }
+        if let Some(multi_workspace) = self.multi_workspace().cloned() {
+            cx.defer(move |cx| {
+                multi_workspace.update(cx, |_, cx| cx.notify()).log_err();
+            });
         }
     }
 
@@ -314,7 +407,7 @@ impl Workspace {
         &mut self,
         panel_id: EntityId,
         focus: bool,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(hosted) = self.hosting.panels.get_mut(&panel_id) else {
@@ -337,9 +430,16 @@ impl Workspace {
                 }
                 self.hosting.activated_satellite = true;
                 let focus_handle = hosted.panel.activation_focus_handle(cx);
-                update_window_maybe_current(satellite.window.into(), window, cx, |window, cx| {
-                    window.activate_window();
-                    window.focus(&focus_handle, cx);
+                let satellite = satellite.window;
+                // Deferred because the caller may be running in the editor
+                // window on behalf of the satellite, which is then busy.
+                cx.defer(move |cx| {
+                    satellite
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            window.focus(&focus_handle, cx);
+                        })
+                        .log_err();
                 });
             }
         }
@@ -581,6 +681,7 @@ fn view_ids(panel: &Arc<dyn PanelHandle>, view_lister: &ViewLister, cx: &App) ->
     view_ids
 }
 
+// Panel entities are pinned as trees, so that what they create follows them.
 fn pin_views(
     panel: &Arc<dyn PanelHandle>,
     view_lister: &ViewLister,
@@ -588,7 +689,7 @@ fn pin_views(
     cx: &mut App,
 ) {
     for entity_id in view_ids(panel, view_lister, cx) {
-        cx.pin_entity(entity_id, window);
+        cx.pin_entity_tree(entity_id, window);
     }
 }
 
@@ -802,7 +903,7 @@ impl SatelliteWindow {
     fn pin_new_views(&mut self, window: &Window, cx: &mut App) {
         for entity_id in view_ids(&self.panel, &self.view_lister, cx) {
             if self.pinned.insert(entity_id) {
-                cx.pin_entity(entity_id, window.window_handle());
+                cx.pin_entity_tree(entity_id, window.window_handle());
             }
         }
     }

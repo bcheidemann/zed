@@ -33,7 +33,8 @@ mod workspace_settings;
 pub use dock::Panel;
 pub use hosting::{
     Hostable, MovePanelToDock, MovePanelToWindow, SatelliteWindow, editor_window_for,
-    update_in_editor_window,
+    focus_where_hosted, in_editor_window, is_editor_or_satellite_active, reveal_in_editor_window,
+    update_in_editor_window, update_where_hosted,
 };
 pub use multi_workspace::{
     CloseWorkspaceSidebar, DraggedSidebar, FocusWorkspaceSidebar, MoveProjectDown,
@@ -7903,6 +7904,7 @@ impl Workspace {
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
+            self.notify_hosted_panels_of_activation(cx);
             if let Some(database_id) = self.database_id {
                 let db = WorkspaceDb::global(cx);
                 cx.background_spawn(async move { db.update_timestamp(database_id).await })

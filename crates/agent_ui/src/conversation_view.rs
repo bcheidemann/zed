@@ -114,6 +114,8 @@ mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
 pub use message_queue::*;
+#[cfg(test)]
+pub(crate) use thread_view::open_link;
 pub use thread_view::*;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -994,7 +996,12 @@ impl ConversationView {
 
         connected.navigate_to_thread(session_id);
         if let Some(view) = self.active_thread() {
-            view.read(cx).activation_focus_handle(cx).focus(window, cx);
+            workspace::focus_where_hosted(
+                &view.read(cx).activation_focus_handle(cx),
+                cx.entity_id(),
+                window,
+                cx,
+            );
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         cx.notify();
@@ -1792,7 +1799,11 @@ impl ConversationView {
         // A subagent's edits are also recorded in its parent's action log, so reviewing the
         // root thread covers the whole conversation.
         if thread.read(cx).parent_session_id().is_none() {
-            AgentDiff::set_active_thread(&self.workspace, thread.clone(), window, cx);
+            let workspace = self.workspace.clone();
+            workspace::in_editor_window(window, cx, |window, cx| {
+                AgentDiff::set_active_thread(&workspace, thread.clone(), window, cx);
+            })
+            .log_err();
         }
 
         let connection = thread.read(cx).connection().clone();
@@ -1947,7 +1958,7 @@ impl ConversationView {
                         .focus_handle(cx)
                         .is_focused(window)
                 {
-                    this.focus_handle.focus(window, cx)
+                    workspace::focus_where_hosted(&this.focus_handle, cx.entity_id(), window, cx)
                 }
             } else {
                 let request_elicitation_subscription =
@@ -1988,7 +1999,7 @@ impl ConversationView {
                 .focus_handle(cx)
                 .is_focused(window)
             {
-                self.focus_handle.focus(window, cx)
+                workspace::focus_where_hosted(&self.focus_handle, cx.entity_id(), window, cx)
             }
         }
         self.emit_load_error_telemetry(&err);
@@ -2416,7 +2427,12 @@ impl ConversationView {
                         .focus_handle(cx)
                         .is_focused(window)
                     {
-                        self.focus_handle.focus(window, cx)
+                        workspace::focus_where_hosted(
+                            &self.focus_handle,
+                            cx.entity_id(),
+                            window,
+                            cx,
+                        )
                     }
                 }
                 self.set_server_state(
@@ -3606,12 +3622,22 @@ impl ConversationView {
                 })
     }
 
-    fn agent_status_visible(&self, window: &Window, cx: &Context<Self>) -> bool {
-        if !window.is_window_active() {
-            return false;
-        }
+    /// The `MultiWorkspace` of the editor window, which is not the root of
+    /// `window` while the panel is in its own window.
+    fn multi_workspace(&self, window: &Window, cx: &App) -> Option<Entity<MultiWorkspace>> {
+        window.root::<MultiWorkspace>().flatten().or_else(|| {
+            let workspace = self.workspace.upgrade()?;
+            workspace.read(cx).multi_workspace()?.upgrade()
+        })
+    }
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+    fn agent_status_visible(&self, window: &Window, cx: &Context<Self>) -> bool {
+        workspace::is_editor_or_satellite_active(window, cx)
+            && self.is_agent_status_shown(window, cx)
+    }
+
+    fn is_agent_status_shown(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if let Some(multi_workspace) = self.multi_workspace(window, cx) {
             self.is_visible(&multi_workspace, cx)
         } else {
             self.workspace
@@ -3622,14 +3648,7 @@ impl ConversationView {
 
     #[cfg(feature = "audio")]
     fn play_notification_sound(&self, window: &Window, cx: &mut Context<Self>) {
-        let visible = window.is_window_active()
-            && if let Some(mw) = window.root::<MultiWorkspace>().flatten() {
-                self.is_visible(&mw, cx)
-            } else {
-                self.workspace
-                    .upgrade()
-                    .is_some_and(|workspace| self.is_visible_in_agent_panel(&workspace, cx))
-            };
+        let visible = self.agent_status_visible(window, cx);
         let settings = AgentSettings::get_global(cx);
         if settings.play_sound_when_agent_done.should_play(visible) {
             Audio::play_sound(Sound::AgentDone, cx);
@@ -3743,7 +3762,8 @@ impl ConversationView {
         let workspace = self.workspace.clone();
         let agent = self.connection_key.clone();
         let view = cx.weak_entity();
-        let handle = window.window_handle().downcast::<MultiWorkspace>();
+        let handle =
+            workspace::editor_window_for(window.window_handle(), cx).downcast::<MultiWorkspace>();
         let project_name = workspace.upgrade().and_then(|workspace| {
             workspace
                 .read(cx)
@@ -3803,7 +3823,7 @@ impl ConversationView {
             };
         self.notification_subscriptions
             .push(cx.observe_window_activation(window, dismiss_if_visible));
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = self.multi_workspace(window, cx) {
             self.notification_subscriptions.push(cx.observe_in(
                 &multi_workspace,
                 window,
@@ -3885,7 +3905,12 @@ impl ConversationView {
             active_thread.update(cx, |thread, cx| {
                 thread.message_editor.update(cx, |editor, cx| {
                     editor.insert_dragged_files(paths, added_worktrees, window, cx);
-                    editor.focus_handle(cx).focus(window, cx);
+                    workspace::focus_where_hosted(
+                        &editor.focus_handle(cx),
+                        cx.entity_id(),
+                        window,
+                        cx,
+                    );
                 })
             });
         }
@@ -3991,7 +4016,12 @@ impl ConversationView {
                                     .focus_handle(cx)
                                     .is_focused(window)
                             {
-                                this.focus_handle.focus(window, cx)
+                                workspace::focus_where_hosted(
+                                    &this.focus_handle,
+                                    cx.entity_id(),
+                                    window,
+                                    cx,
+                                )
                             }
                             cx.notify();
                         }

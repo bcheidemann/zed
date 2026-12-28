@@ -98,8 +98,9 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    CollaboratorId, DraggedSelection, DraggedTab, Hostable, MultiWorkspace, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
@@ -471,6 +472,7 @@ struct SerializedActiveThread {
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
+            workspace.register_hostable_panel::<AgentPanel>();
             workspace
                 .register_action(|workspace, _: &NewThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -1843,6 +1845,10 @@ impl AgentPanel {
     pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
         let workspace_read = workspace.read(cx);
 
+        if workspace_read.is_panel_popped_out::<AgentPanel>() {
+            return workspace_read.satellite_window::<AgentPanel>().is_some();
+        }
+
         workspace_read
             .panel::<AgentPanel>(cx)
             .map(|panel| {
@@ -2842,7 +2848,8 @@ impl AgentPanel {
         ));
         let workspace = self.workspace.clone();
         let panel = cx.weak_entity();
-        let handle = window.window_handle().downcast::<MultiWorkspace>();
+        let handle =
+            workspace::editor_window_for(window.window_handle(), cx).downcast::<MultiWorkspace>();
         let project_name = workspace.upgrade().and_then(|workspace| {
             workspace
                 .read(cx)
@@ -2891,14 +2898,11 @@ impl AgentPanel {
                 this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
             });
         let multi_workspace_subscription =
-            window
-                .root::<MultiWorkspace>()
-                .flatten()
-                .map(|multi_workspace| {
-                    cx.observe_in(&multi_workspace, window, move |this, _, window, cx| {
-                        this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
-                    })
-                });
+            self.multi_workspace(window, cx).map(|multi_workspace| {
+                cx.observe_in(&multi_workspace, window, move |this, _, window, cx| {
+                    this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
+                })
+            });
         let agent_panel_subscription = cx.subscribe_in(
             &this_panel,
             window,
@@ -2961,7 +2965,7 @@ impl AgentPanel {
     }
 
     fn active_terminal_visible(&self, terminal_id: TerminalId, window: &Window, cx: &App) -> bool {
-        if !window.is_window_active() {
+        if !workspace::is_editor_or_satellite_active(window, cx) {
             return false;
         }
         if !self.terminal_surface_visible(terminal_id) {
@@ -2970,7 +2974,7 @@ impl AgentPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return false;
         };
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = self.multi_workspace(window, cx) {
             let multi_workspace = multi_workspace.read(cx);
             if multi_workspace.workspace() != &workspace {
                 return false;
@@ -2979,17 +2983,26 @@ impl AgentPanel {
         AgentPanel::is_visible(&workspace, cx)
     }
 
+    /// The `MultiWorkspace` of the editor window, which is not the root of
+    /// `window` while the panel is in its own window.
+    fn multi_workspace(&self, window: &Window, cx: &App) -> Option<Entity<MultiWorkspace>> {
+        window.root::<MultiWorkspace>().flatten().or_else(|| {
+            let workspace = self.workspace.upgrade()?;
+            workspace.read(cx).multi_workspace()?.upgrade()
+        })
+    }
+
     fn terminal_surface_visible(&self, terminal_id: TerminalId) -> bool {
         self.active_terminal_id() == Some(terminal_id)
             && matches!(self.visible_surface(), VisibleSurface::Terminal(_))
     }
 
     fn terminal_status_visible(&self, terminal_id: TerminalId, window: &Window, cx: &App) -> bool {
-        if !window.is_window_active() {
+        if !workspace::is_editor_or_satellite_active(window, cx) {
             return false;
         }
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = self.multi_workspace(window, cx) {
             let multi_workspace = multi_workspace.read(cx);
             if multi_workspace.sidebar_open() && multi_workspace.is_threads_list_view_active(cx) {
                 return true;
@@ -3081,7 +3094,12 @@ impl AgentPanel {
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.entity_id() == draft.entity_id() {
                 if focus {
-                    self.activation_focus_handle(cx).focus(window, cx);
+                    workspace::focus_where_hosted(
+                        &self.activation_focus_handle(cx),
+                        cx.entity_id(),
+                        window,
+                        cx,
+                    );
                 }
                 return;
             }
@@ -3693,7 +3711,12 @@ impl AgentPanel {
 
         active_thread.update(cx, |active_thread, cx| {
             active_thread.expand_message_editor(&ExpandMessageEditor, window, cx);
-            active_thread.activation_focus_handle(cx).focus(window, cx);
+            workspace::focus_where_hosted(
+                &active_thread.activation_focus_handle(cx),
+                cx.entity_id(),
+                window,
+                cx,
+            );
         })
     }
 
@@ -3703,8 +3726,12 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle, cx);
-        self.agent_panel_menu_handle.toggle(window, cx);
+        let focus_handle = self.focus_handle.clone();
+        let menu_handle = self.agent_panel_menu_handle.clone();
+        workspace::update_where_hosted(cx.entity_id(), window, cx, move |window, cx| {
+            focus_handle.focus(window, cx);
+            menu_handle.toggle(window, cx);
+        });
     }
 
     pub fn toggle_new_thread_menu(
@@ -3717,7 +3744,10 @@ impl AgentPanel {
             return;
         }
 
-        self.new_thread_menu_handle.toggle(window, cx);
+        let menu_handle = self.new_thread_menu_handle.clone();
+        workspace::update_where_hosted(cx.entity_id(), window, cx, move |window, cx| {
+            menu_handle.toggle(window, cx);
+        });
     }
 
     pub fn increase_font_size(
@@ -3807,7 +3837,12 @@ impl AgentPanel {
             cx.emit(PanelEvent::ZoomOut);
         } else {
             if !self.focus_handle(cx).contains_focused(window, cx) {
-                self.activation_focus_handle(cx).focus(window, cx);
+                workspace::focus_where_hosted(
+                    &self.activation_focus_handle(cx),
+                    cx.entity_id(),
+                    window,
+                    cx,
+                );
             }
             cx.emit(PanelEvent::ZoomIn);
         }
@@ -4079,24 +4114,36 @@ impl AgentPanel {
                     buffer.set_capability(language::Capability::ReadWrite, cx);
                 });
 
-                workspace.update_in(cx, |workspace, window, cx| {
-                    let buffer =
-                        cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
-
-                    workspace.add_item_to_active_pane(
-                        Box::new(cx.new(|cx| {
-                            let mut editor =
-                                Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
-                            editor.set_breadcrumb_header(title);
-                            editor.disable_mouse_wheel_zoom();
-                            editor
-                        })),
-                        None,
-                        true,
+                cx.update(|window, cx| {
+                    workspace::reveal_in_editor_window(
+                        &workspace,
                         window,
                         cx,
-                    );
-                })?;
+                        |workspace, window, cx| {
+                            let buffer = cx.new(|cx| {
+                                MultiBuffer::singleton(buffer, cx).with_title(title.clone())
+                            });
+
+                            workspace.add_item_to_active_pane(
+                                Box::new(cx.new(|cx| {
+                                    let mut editor = Editor::for_multibuffer(
+                                        buffer,
+                                        Some(project.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                    editor.set_breadcrumb_header(title);
+                                    editor.disable_mouse_wheel_zoom();
+                                    editor
+                                })),
+                                None,
+                                true,
+                                window,
+                                cx,
+                            );
+                        },
+                    )
+                })??;
 
                 anyhow::Ok(())
             })
@@ -4425,7 +4472,12 @@ impl AgentPanel {
         self.refresh_base_view_subscriptions(window, cx);
 
         if focus {
-            self.activation_focus_handle(cx).focus(window, cx);
+            workspace::focus_where_hosted(
+                &self.activation_focus_handle(cx),
+                cx.entity_id(),
+                window,
+                cx,
+            );
         }
         cx.emit(AgentPanelEvent::ActiveViewChanged);
     }
@@ -4791,7 +4843,7 @@ impl AgentPanel {
         };
         let host = Rc::new(AgentPanelSiblingHost::new(
             cx.weak_entity(),
-            window.window_handle(),
+            workspace::editor_window_for(window.window_handle(), cx),
         )) as Rc<dyn agent::SiblingThreadHost>;
         native_connection.0.update(cx, |native_agent, _cx| {
             native_agent.set_sibling_thread_host(host);
@@ -5072,6 +5124,8 @@ pub enum AgentPanelEvent {
     TerminalCloseRequested { metadata: TerminalThreadMetadata },
     ThreadInteracted { thread_id: ThreadId },
 }
+
+impl Hostable for AgentPanel {}
 
 impl EventEmitter<PanelEvent> for AgentPanel {}
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
@@ -6738,6 +6792,7 @@ impl Render for AgentPanel {
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
             .on_action(cx.listener(Self::manage_skills))
             .on_action(cx.listener(Self::toggle_options_menu))
+            .on_action(cx.listener(Self::toggle_new_thread_menu))
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
@@ -7103,7 +7158,7 @@ mod tests {
     use crate::test_support::{
         active_session_id, active_thread_id, open_thread_with_connection,
         open_thread_with_custom_connection, register_test_sidebar, send_message,
-        set_stub_agent_connection,
+        set_stub_agent_connection, type_draft_prompt,
     };
     use acp_thread::{AgentConnection, StubAgentConnection, ThreadStatus};
     use action_log::ActionLog;
@@ -15288,5 +15343,299 @@ mod tests {
                 &session_id
             );
         });
+    }
+
+    fn pop_out_agent_panel(
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Workspace>, gpui::AnyWindowHandle) {
+        let workspace = cx.update(|window, cx| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .expect("test window should have a MultiWorkspace root")
+                .read(cx)
+                .workspace()
+                .clone()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.pop_out_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let satellite = workspace
+            .read_with(cx, |workspace, _| {
+                workspace.satellite_window::<AgentPanel>()
+            })
+            .expect("the satellite should be open");
+        (workspace, satellite)
+    }
+
+    fn assert_thread_views_are_in(
+        panel: &Entity<AgentPanel>,
+        expected: gpui::AnyWindowHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            let conversation_view = panel.read(cx).active_conversation_view().unwrap().clone();
+            let thread_view = panel.read(cx).active_thread_view(cx).unwrap();
+            let message_editor = thread_view.read(cx).message_editor.clone();
+            let editor = message_editor.read(cx).editor().clone();
+            for entity_id in [
+                panel.entity_id(),
+                conversation_view.entity_id(),
+                thread_view.entity_id(),
+                message_editor.entity_id(),
+                editor.entity_id(),
+            ] {
+                assert_eq!(cx.pinned_window(entity_id), Some(expected));
+            }
+        });
+    }
+
+    fn message_editor_focused(
+        panel: &Entity<AgentPanel>,
+        window: gpui::AnyWindowHandle,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        cx.cx
+            .update_window(window, |_, window, cx| {
+                thread_view
+                    .read(cx)
+                    .message_editor
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_satellite_keeps_thread_and_draft(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        type_draft_prompt(&panel, "follow up", &mut cx);
+        let editor_window = cx.update(|window, _| window.window_handle());
+        let thread_view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        let session_id = active_session_id(&panel, &cx);
+        let check = |cx: &mut VisualTestContext, status: ThreadStatus| {
+            panel.read_with(cx, |panel, cx| {
+                assert_eq!(panel.active_thread_view(cx).unwrap(), thread_view);
+                assert_eq!(thread_view.read(cx).thread.read(cx).status(), status);
+                let message_editor = thread_view.read(cx).message_editor.clone();
+                assert_eq!(message_editor.read(cx).text(cx), "follow up");
+            });
+        };
+
+        let (workspace, satellite) = pop_out_agent_panel(&mut cx);
+        assert_thread_views_are_in(&panel, satellite, &mut cx);
+        assert!(message_editor_focused(&panel, satellite, &mut cx));
+        check(&mut cx, ThreadStatus::Generating);
+
+        connection.end_turn(session_id, acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        check(&mut cx, ThreadStatus::Idle);
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.dock_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert_thread_views_are_in(&panel, editor_window, &mut cx);
+        assert!(message_editor_focused(&panel, editor_window, &mut cx));
+        check(&mut cx, ThreadStatus::Idle);
+    }
+
+    #[gpui::test]
+    async fn test_satellite_new_and_reactivated_threads(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let first_thread_id = active_thread_id(&panel, &cx);
+        let editor_window = cx.update(|window, _| window.window_handle());
+        let (workspace, satellite) = pop_out_agent_panel(&mut cx);
+
+        // As the sidebar does, from the editor window.
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_external_thread_with_server(
+                    Rc::new(StubAgentServer::new(connection.clone())),
+                    window,
+                    cx,
+                );
+            });
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        assert_ne!(active_thread_id(&panel, &cx), first_thread_id);
+        assert_thread_views_are_in(&panel, satellite, &mut cx);
+        assert!(message_editor_focused(&panel, satellite, &mut cx));
+        assert!(!message_editor_focused(&panel, editor_window, &mut cx));
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.load_agent_thread(
+                    Agent::Stub,
+                    first_thread_id,
+                    None,
+                    None,
+                    true,
+                    AgentThreadSource::Sidebar,
+                    window,
+                    cx,
+                );
+            });
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), first_thread_id);
+        assert_thread_views_are_in(&panel, satellite, &mut cx);
+        assert!(message_editor_focused(&panel, satellite, &mut cx));
+
+        // Menus toggled by a keybinding in the editor open in the satellite.
+        workspace.update_in(&mut cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.cx
+            .update_window(satellite, |_, _, cx| {
+                let menu_handle = panel.read(cx).new_thread_menu_handle.clone();
+                assert!(menu_handle.is_deployed());
+                menu_handle.hide(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // From the satellite itself.
+        cx.cx
+            .update_window(satellite, |_, window, cx| {
+                window.dispatch_action(Box::new(NewThread), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(active_thread_id(&panel, &cx), first_thread_id);
+        assert_thread_views_are_in(&panel, satellite, &mut cx);
+        assert!(message_editor_focused(&panel, satellite, &mut cx));
+
+        let terminal_id = workspace.update_in(&mut cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.insert_test_terminal("Build", true, window, cx)
+            })
+        });
+        let terminal_id = terminal_id.expect("test terminal should be inserted");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = panel.read(cx).terminals[&terminal_id].view.clone();
+            assert_eq!(cx.pinned_window(view.entity_id()), Some(satellite));
+        });
+    }
+
+    fn activate_satellite_and_review(
+        panel: &Entity<AgentPanel>,
+        workspace: &WeakEntity<Workspace>,
+        satellite: gpui::AnyWindowHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        let thread = panel.read_with(cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        cx.cx
+            .update_window(satellite, |_, window, cx| {
+                window.activate_window();
+                crate::AgentDiffPane::deploy(thread, workspace.clone(), window, cx).unwrap();
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_opening_a_file_from_satellite_lands_in_editor(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let editor_window = cx.update(|window, _| window.window_handle());
+        let (workspace, satellite) = pop_out_agent_panel(&mut cx);
+
+        let weak_workspace = workspace.downgrade();
+        cx.cx
+            .update_window(satellite, |_, window, cx| {
+                crate::conversation_view::open_link("file.txt".into(), &weak_workspace, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            let item = workspace
+                .read(cx)
+                .active_item(cx)
+                .expect("the file should open in the editor window");
+            assert_eq!(cx.pinned_window(item.item_id()), None);
+            assert!(item.item_focus_handle(cx).contains_focused(window, cx));
+            let current_window = cx.with_window(item.item_id(), |window, _| window.window_handle());
+            assert!(current_window.is_none_or(|window| window == editor_window));
+        });
+
+        // "Review changes", including the diff toolbar's focus.
+        activate_satellite_and_review(&panel, &weak_workspace, satellite, &mut cx);
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            let item = workspace.read(cx).active_item(cx).unwrap();
+            assert!(item.downcast::<crate::AgentDiffPane>().is_some());
+            assert_eq!(cx.pinned_window(item.item_id()), None);
+            assert!(item.item_focus_handle(cx).contains_focused(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_satellite_agent_notifications(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        let editor_window = cx.update(|window, _| window.window_handle());
+        let (_, satellite) = pop_out_agent_panel(&mut cx);
+        let session_id = active_session_id(&panel, &cx);
+        let finish_turn = |cx: &mut VisualTestContext| {
+            send_message(&panel, cx);
+            connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+            cx.run_until_parked();
+        };
+        let activate = |window: gpui::AnyWindowHandle, cx: &mut VisualTestContext| {
+            cx.cx
+                .update_window(window, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        for window in [satellite, editor_window] {
+            activate(window, &mut cx);
+            finish_turn(&mut cx);
+            assert!(cx.delivered_system_notifications().is_empty());
+        }
+
+        cx.deactivate_window();
+        finish_turn(&mut cx);
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        let dismissed_before = cx.dismissed_system_notifications().len();
+        activate(editor_window, &mut cx);
+        assert_eq!(
+            cx.dismissed_system_notifications().len(),
+            dismissed_before + 1
+        );
+
+        // Clicking a notification goes to the satellite.
+        cx.deactivate_window();
+        finish_turn(&mut cx);
+        let tag = cx.delivered_system_notifications().pop().unwrap().tag;
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag,
+            action_id: None,
+        });
+        cx.run_until_parked();
+        cx.cx
+            .update_window(satellite, |_, window, _| assert!(window.is_window_active()))
+            .unwrap();
+        assert!(message_editor_focused(&panel, satellite, &mut cx));
     }
 }

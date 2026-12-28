@@ -54,7 +54,7 @@ impl AgentDiffPane {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        workspace.update(cx, |workspace, cx| {
+        workspace::reveal_in_editor_window(&workspace, window, cx, |workspace, window, cx| {
             Self::deploy_in_workspace(thread, workspace, window, cx)
         })
     }
@@ -1278,6 +1278,11 @@ impl AgentDiff {
             .map(|global| global.0.clone())
             .unwrap_or_else(|| {
                 let entity = cx.new(|_cx| Self::default());
+                // Shared by all workspaces, whichever view happens to create it.
+                if let Some(window) = cx.active_window() {
+                    let window = workspace::editor_window_for(window, cx);
+                    cx.detach_entity_tree(entity.entity_id(), window);
+                }
                 let global = AgentDiffGlobal(entity.clone());
                 cx.set_global(global);
                 entity
