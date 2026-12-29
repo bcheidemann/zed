@@ -5,10 +5,11 @@ use crate::{
     utils::{RetainedFocusExt as _, WithRemSize},
 };
 use gpui::{
-    Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, Bounds, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, HoverListenerMode, KeyContext, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity,
-    anchored, canvas, deferred, point, prelude::*, px, relative,
+    Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, AvailableSpace, Bounds,
+    DismissEvent, Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, HoverListenerMode, InspectorElementId, KeyContext, LayoutId, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, Position, Role, Size, Style, Subscription,
+    TaskExt, WeakEntity, anchored, canvas, deferred, point, prelude::*, px, relative, size,
 };
 use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
@@ -334,6 +335,168 @@ pub struct DocumentationAside {
 impl DocumentationAside {
     pub fn new(side: DocumentationSide, render: Rc<dyn Fn(&mut App) -> AnyElement>) -> Self {
         Self { side, render }
+    }
+}
+
+const ASIDE_GAP: Pixels = px(4.);
+const ASIDE_WINDOW_MARGIN: Pixels = px(4.);
+/// Narrower than this, an aside reads worse beside its menu than above it.
+const ASIDE_MIN_WIDTH: Rems = rems(12.);
+
+/// Draws the documentation aside of a menu item wherever the window has room for
+/// it: beside the menu on the preferred side, else on the other side, else above
+/// or below the menu.
+///
+/// Must be a child of the `relative` element that wraps the menu. What fits
+/// depends on where the menu ends up in its window, not on the window's size.
+pub struct DocumentationAsideOverlay {
+    side: DocumentationSide,
+    item_top: Pixels,
+    item_height: Pixels,
+    aside: AnyElement,
+}
+
+impl DocumentationAsideOverlay {
+    /// `item_top` is relative to the top of the menu.
+    pub fn new(
+        side: DocumentationSide,
+        item_top: Pixels,
+        item_height: Pixels,
+        aside: impl IntoElement,
+    ) -> Self {
+        Self {
+            side,
+            item_top,
+            item_height,
+            aside: aside.into_any_element(),
+        }
+    }
+}
+
+impl Element for DocumentationAsideOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            position: Position::Absolute,
+            ..Style::default()
+        };
+        style.inset.top = px(0.).into();
+        style.inset.left = px(0.).into();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        menu: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let margin = window.client_inset().unwrap_or_default() + ASIDE_WINDOW_MARGIN;
+        let viewport = window.viewport_size();
+        let left_edge = margin;
+        let right_edge = viewport.width - margin;
+        let top_edge = margin;
+        let bottom_edge = viewport.height - margin;
+
+        let natural = self.aside.layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+            window,
+            cx,
+        );
+
+        let room = |side| match side {
+            DocumentationSide::Left => menu.left() - ASIDE_GAP - left_edge,
+            DocumentationSide::Right => right_edge - menu.right() - ASIDE_GAP,
+        };
+        let opposite = match self.side {
+            DocumentationSide::Left => DocumentationSide::Right,
+            DocumentationSide::Right => DocumentationSide::Left,
+        };
+        let min_width = natural
+            .width
+            .min(ASIDE_MIN_WIDTH.to_pixels(window.rem_size()));
+        let mut measure = |width: Pixels, window: &mut Window, cx: &mut App| {
+            self.aside.layout_as_root(
+                size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+                window,
+                cx,
+            )
+        };
+
+        let beside = [self.side, opposite]
+            .into_iter()
+            .find(|side| room(*side) >= min_width);
+        let stacked = if beside.is_none() {
+            let width = natural.width.min(right_edge - left_edge);
+            let measured = measure(width, window, cx);
+            let x = menu.left().min(right_edge - measured.width).max(left_edge);
+            let above = menu.top() - ASIDE_GAP - measured.height;
+            let below = menu.bottom() + ASIDE_GAP;
+            if above >= top_edge {
+                Some(point(x, above))
+            } else if below + measured.height <= bottom_edge {
+                Some(point(x, below))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let origin = stacked.unwrap_or_else(|| {
+            let side = beside.unwrap_or_else(|| {
+                if room(self.side) >= room(opposite) {
+                    self.side
+                } else {
+                    opposite
+                }
+            });
+            let measured = measure(natural.width.min(room(side)), window, cx);
+            let x = match side {
+                DocumentationSide::Left => menu.left() - ASIDE_GAP - measured.width,
+                DocumentationSide::Right => menu.right() + ASIDE_GAP,
+            };
+            let item_center = menu.top() + self.item_top + self.item_height / 2.;
+            let y = (item_center - measured.height / 2.)
+                .min(bottom_edge - measured.height)
+                .max(top_edge);
+            point(x, y)
+        });
+        self.aside.prepaint_at(origin, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.aside.paint(window, cx);
     }
 }
 
@@ -2358,10 +2521,6 @@ impl Render for ContextMenu {
         // style (e.g. the editor with a custom `buffer_line_height`), so always
         // apply the default line height to render the same everywhere.
         let line_height = relative(BufferLineHeight::Comfortable.value());
-        let window_size = window.viewport_size();
-        let rem_size = window.rem_size();
-        let is_wide_window = window_size.width / rem_size > rems_from_px(800_f32).0;
-
         let focus_submenu = match &self.submenu_state {
             SubmenuState::Open(open_submenu)
                 if self
@@ -2383,10 +2542,9 @@ impl Render for ContextMenu {
                 .line_height(line_height)
                 .elevation_2(cx)
                 .w_full()
+                .max_w_96()
                 .p_2()
                 .overflow_hidden()
-                .when(is_wide_window, |this| this.max_w_96())
-                .when(!is_wide_window, |this| this.max_w_48())
                 .child((aside.render)(cx))
         };
 
@@ -2538,56 +2696,40 @@ impl Render for ContextMenu {
             .clone()
             .filter(|_| !isolate_parent_key_context);
 
-        if is_wide_window {
-            let menu_bounds = self.main_menu_observed_bounds.get();
-            let trigger_bounds = self
-                .documentation_aside
-                .as_ref()
-                .and_then(|(ix, _)| self.aside_trigger_bounds.borrow().get(ix).copied());
+        let menu_bounds = self.main_menu_observed_bounds.get();
+        let trigger_bounds = self
+            .documentation_aside
+            .as_ref()
+            .and_then(|(ix, _)| self.aside_trigger_bounds.borrow().get(ix).copied());
 
-            let trigger_position = match (menu_bounds, trigger_bounds) {
-                (Some(menu_bounds), Some(trigger_bounds)) => {
-                    let relative_top = trigger_bounds.origin.y - menu_bounds.origin.y;
-                    let height = trigger_bounds.size.height;
-                    Some((relative_top, height))
-                }
-                _ => None,
-            };
+        let trigger_position = match (menu_bounds, trigger_bounds) {
+            (Some(menu_bounds), Some(trigger_bounds)) => {
+                let relative_top = trigger_bounds.origin.y - menu_bounds.origin.y;
+                let height = trigger_bounds.size.height;
+                Some((relative_top, height))
+            }
+            _ => None,
+        };
 
-            div()
-                .when_some(parent_key_context, |this, context| {
-                    this.key_context(context)
-                })
-                .relative()
-                .child(render_menu(cx, window))
-                // Only render the aside once we have trigger bounds to avoid flicker.
-                .when_some(trigger_position, |this, (top, height)| {
-                    this.children(aside.map(|(_, aside)| {
-                        h_flex()
-                            .absolute()
-                            .when(aside.side == DocumentationSide::Left, |el| {
-                                el.right_full().mr_1()
-                            })
-                            .when(aside.side == DocumentationSide::Right, |el| {
-                                el.left_full().ml_1()
-                            })
-                            .top(top)
-                            .h(height)
-                            .child(render_aside(aside, cx))
-                    }))
-                })
-        } else {
-            v_flex()
-                .when_some(parent_key_context, |this, context| {
-                    this.key_context(context)
-                })
-                .w_full()
-                .relative()
-                .gap_1()
-                .justify_end()
-                .children(aside.map(|(_, aside)| render_aside(aside, cx)))
-                .child(render_menu(cx, window))
-        }
+        div()
+            .when_some(parent_key_context, |this, context| {
+                this.key_context(context)
+            })
+            .relative()
+            .child(render_menu(cx, window))
+            // Only render the aside once we have trigger bounds to avoid flicker.
+            .when_some(trigger_position, |this, (top, height)| {
+                this.children(aside.map(|(_, aside)| {
+                    DocumentationAsideOverlay::new(
+                        aside.side,
+                        top,
+                        height,
+                        div()
+                            .debug_selector(|| "documentation-aside".into())
+                            .child(render_aside(aside, cx)),
+                    )
+                }))
+            })
     }
 }
 
@@ -2647,6 +2789,65 @@ mod tests {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
         })
+    }
+
+    /// Opens a menu `left` from the left edge of a window of the given width,
+    /// with the documentation aside of its only entry showing on its left, and
+    /// returns the bounds of the menu and the aside.
+    fn aside_test_bounds(
+        cx: &mut TestAppContext,
+        window_width: Pixels,
+        left: Pixels,
+    ) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let (menu, mut cx) = submenu_test_window(cx, |window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                menu.fixed_width(px(200.).into()).item(
+                    ContextMenuEntry::new("Manual")
+                        .documentation_aside(DocumentationSide::Left, |_| {
+                            div().w(px(150.)).h(px(20.)).into_any_element()
+                        }),
+                )
+            })
+        });
+        let view = cx
+            .update(|window, _| window.root::<SubmenuTestView>())
+            .flatten()
+            .expect("the window shows the test view");
+        cx.simulate_resize(size(window_width, px(600.)));
+        view.update(&mut cx, |view, cx| {
+            view.left = left;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        menu.update(&mut cx, |menu, cx| {
+            let ContextMenuItem::Entry(entry) = &menu.items[0] else {
+                panic!("expected an entry");
+            };
+            menu.documentation_aside = entry.documentation_aside.clone().map(|aside| (0, aside));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let menu_bounds = menu.update(&mut cx, |menu, _| menu.main_menu_observed_bounds.get());
+        (
+            menu_bounds.expect("the menu was drawn"),
+            cx.debug_bounds("documentation-aside")
+                .expect("the aside was drawn"),
+        )
+    }
+
+    #[gpui::test]
+    fn documentation_aside_goes_where_the_window_has_room(cx: &mut TestAppContext) {
+        // Narrow windows still put it beside the menu if it fits there.
+        let (menu, aside) = aside_test_bounds(cx, px(620.), px(300.));
+        assert!(aside.right() <= menu.left() && aside.left() >= px(0.));
+
+        let (menu, aside) = aside_test_bounds(cx, px(620.), px(20.));
+        assert!(aside.left() >= menu.right() && aside.right() <= px(620.));
+
+        let (menu, aside) = aside_test_bounds(cx, px(300.), px(50.));
+        assert!(aside.bottom() <= menu.top() || aside.top() >= menu.bottom());
+        assert!(aside.left() >= px(0.) && aside.right() <= px(300.));
+        assert!(aside.size.width > px(150.), "{aside:?} should not be squeezed");
     }
 
     #[gpui::test]

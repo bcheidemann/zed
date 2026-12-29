@@ -16,12 +16,12 @@ use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::status::{FileStatus, GitSummary};
 use gpui::{
     Action, AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, ClipboardItem, Context,
-    DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement, IntoElement, KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, point, px, size,
-    uniform_list,
+    DismissEvent, Div, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, InteractiveElement, IntoElement, KeyContext, ListHorizontalSizingBehavior,
+    ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Subscription,
+    Task, UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, point, px,
+    size, uniform_list,
 };
 use language::{Anchor, BufferId, BufferSnapshot, DiskState, OffsetRangeExt, OutlineItem};
 use language::{LanguageAwareStyling, language_settings::LanguageSettings};
@@ -53,7 +53,7 @@ use ui::{
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
-    OpenInTerminal, WeakItemHandle, Workspace,
+    Hostable, OpenInTerminal, WeakItemHandle, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
     item::ItemHandle,
     searchable::{SearchEvent, SearchableItem},
@@ -1003,6 +1003,7 @@ struct SerializedOutlinePanel {
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_hostable_panel::<OutlinePanel>();
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
         });
@@ -5708,6 +5709,18 @@ impl Panel for OutlinePanel {
     }
 }
 
+impl Hostable for OutlinePanel {
+    fn view_entities(&self, _: &App) -> Vec<EntityId> {
+        let mut views = vec![self.filter_editor.entity_id()];
+        views.extend(
+            self.context_menu
+                .as_ref()
+                .map(|(menu, ..)| menu.entity_id()),
+        );
+        views
+    }
+}
+
 impl Focusable for OutlinePanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -6021,6 +6034,7 @@ mod tests {
     use workspace::{MultiWorkspace, OpenOptions, OpenVisible, ToolbarItemView};
 
     use super::*;
+    use gpui::AnyWindowHandle;
 
     const SELECTED_MARKER: &str = "  <==== selected";
 
@@ -13621,5 +13635,68 @@ test/
             assert_eq!(selection.head(), selection.end);
             (start.buffer_id, (start..end).to_point(buffer))
         })
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_follows_the_editor_from_its_own_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/test", json!({ "src": { "lib.rs": "fn first() {}" } }))
+            .await;
+        let project = Project::test(fs, ["/test".as_ref()], cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let editor_window: AnyWindowHandle = window.into();
+        let cx = &mut VisualTestContext::from_window(editor_window, cx);
+        let outline_panel = outline_panel(&workspace, cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.pop_out_panel::<OutlinePanel>(window, cx)
+        });
+        cx.run_until_parked();
+        let satellite = workspace
+            .read_with(cx, |workspace, _| {
+                workspace.satellite_window::<OutlinePanel>()
+            })
+            .expect("the satellite should be open");
+
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from("/test/src/lib.rs"),
+                        OpenOptions {
+                            visible: Some(OpenVisible::All),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked();
+
+        let panel_window = cx.update(|_, cx| {
+            cx.with_window(outline_panel.entity_id(), |window, _| {
+                window.window_handle()
+            })
+        });
+        assert_eq!(panel_window, Some(satellite));
+        outline_panel.update(cx, |outline_panel, cx| {
+            assert!(outline_panel.active);
+            let entries = display_entries(
+                &project,
+                &snapshot(outline_panel, cx),
+                &outline_panel.cached_entries,
+                None,
+                cx,
+            );
+            assert!(entries.contains("outline: fn first"), "{entries}");
+        });
     }
 }

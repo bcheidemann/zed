@@ -2,10 +2,10 @@ use gpui::{KeyContext, canvas};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{
-    ActiveTheme, Color, Context, Disableable, DocumentationAside, DocumentationSide, FluentBuilder,
+    ActiveTheme, Color, Context, Disableable, DocumentationAside, DocumentationAsideOverlay, FluentBuilder,
     InteractiveElement, IntoElement, Label, LabelCommon, ListItem, ListItemSpacing, ParentElement,
     Render, ScrollAxes, Scrollbars, Styled, StyledExt, Window, WithScrollbar, div, h_flex,
-    rems_from_px, utils::WithRemSize, v_flex,
+    utils::WithRemSize, v_flex,
 };
 
 use crate::shape::Shape;
@@ -147,10 +147,6 @@ impl<D: PickerDelegate> Picker<D> {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
-        let window_size = window.viewport_size();
-        let rem_size = window.rem_size();
-        let is_wide_window = window_size.width / rem_size > rems_from_px(800_f32).0;
-
         let aside = self.delegate.documentation_aside(window, cx);
 
         let editor_position = self.delegate.editor_position();
@@ -288,55 +284,37 @@ impl<D: PickerDelegate> Picker<D> {
                 .occlude()
                 .elevation_2(cx)
                 .w_full()
+                .max_w_96()
                 .p_2()
                 .overflow_hidden()
-                .when(is_wide_window, |this| this.max_w_96())
-                .when(!is_wide_window, |this| this.max_w_48())
                 .child((aside.render)(cx))
         };
 
-        if is_wide_window {
-            let aside_index = self.delegate.documentation_aside_index();
-            let picker_bounds = self.picker_bounds.get();
-            let item_bounds =
-                aside_index.and_then(|ix| self.item_bounds.borrow().get(&ix).copied());
+        let aside_index = self.delegate.documentation_aside_index();
+        let picker_bounds = self.picker_bounds.get();
+        let item_bounds = aside_index.and_then(|ix| self.item_bounds.borrow().get(&ix).copied());
 
-            let item_position = match (picker_bounds, item_bounds) {
-                (Some(picker_bounds), Some(item_bounds)) => {
-                    let relative_top = item_bounds.origin.y - picker_bounds.origin.y;
-                    let height = item_bounds.size.height;
-                    Some((relative_top, height))
-                }
-                _ => None,
-            };
+        let item_position = match (picker_bounds, item_bounds) {
+            (Some(picker_bounds), Some(item_bounds)) => {
+                let relative_top = item_bounds.origin.y - picker_bounds.origin.y;
+                let height = item_bounds.size.height;
+                Some((relative_top, height))
+            }
+            _ => None,
+        };
 
-            div()
-                .relative()
-                .child(menu)
-                // Only render the aside once we have bounds to avoid flicker
-                .when_some(item_position, |this, (top, height)| {
-                    this.child(
-                        h_flex()
-                            .absolute()
-                            .when(aside.side == DocumentationSide::Left, |el| {
-                                el.right_full().mr_1()
-                            })
-                            .when(aside.side == DocumentationSide::Right, |el| {
-                                el.left_full().ml_1()
-                            })
-                            .top(top)
-                            .h(height)
-                            .child(render_aside(aside, cx)),
-                    )
-                })
-        } else {
-            v_flex()
-                .w_full()
-                .gap_1()
-                .justify_end()
-                .child(render_aside(aside, cx))
-                .child(menu)
-        }
+        div()
+            .relative()
+            .child(menu)
+            // Only render the aside once we have bounds to avoid flicker
+            .when_some(item_position, |this, (top, height)| {
+                this.child(DocumentationAsideOverlay::new(
+                    aside.side,
+                    top,
+                    height,
+                    render_aside(aside, cx),
+                ))
+            })
     }
 
     fn render_with_preview_below(

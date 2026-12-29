@@ -1,4 +1,5 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
+use crate::hosting::PoppedOutPanels;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
@@ -282,6 +283,7 @@ pub struct Dock {
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
+    popped_out: PoppedOutPanels,
     _subscriptions: [Subscription; 2],
 }
 
@@ -417,6 +419,7 @@ impl Dock {
     pub fn new(
         position: DockPosition,
         modal_layer: Entity<ModalLayer>,
+        popped_out: PoppedOutPanels,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
@@ -449,6 +452,7 @@ impl Dock {
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
+                popped_out,
             }
         });
 
@@ -539,10 +543,45 @@ impl Dock {
             .map(|entry| &entry.panel)
     }
 
+    pub(crate) fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> + Clone {
+        self.panel_entries.iter().map(|entry| &entry.panel)
+    }
+
+    pub(crate) fn panel_index_for_id(&self, panel_id: EntityId) -> Option<usize> {
+        self.panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_id() == panel_id)
+    }
+
+    fn is_popped_out(&self, panel_id: EntityId) -> bool {
+        self.popped_out.borrow().contains_key(&panel_id)
+    }
+
+    /// Stops showing a panel that is moving to its own window, without
+    /// deactivating it, since it stays visible there.
+    pub(crate) fn release_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_panel()
+            .is_some_and(|panel| panel.panel_id() == panel_id)
+        {
+            self.restoration.discard_pending();
+            self.active_panel_index = None;
+            self.set_open_internal(false, window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn first_enabled_panel_idx(&mut self, cx: &mut Context<Self>) -> anyhow::Result<usize> {
         self.panel_entries
             .iter()
-            .position(|entry| entry.panel.enabled(cx))
+            .position(|entry| {
+                entry.panel.enabled(cx) && !self.is_popped_out(entry.panel.panel_id())
+            })
             .with_context(|| {
                 format!(
                     "Couldn't find any enabled panel for the {} dock.",
@@ -720,6 +759,23 @@ impl Dock {
                 &panel,
                 window,
                 move |this, panel, event, window, cx| match event {
+                    PanelEvent::Activate | PanelEvent::Close
+                        if this.is_popped_out(panel.entity_id()) =>
+                    {
+                        let panel_id = panel.entity_id();
+                        let activate = matches!(event, PanelEvent::Activate);
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                if activate {
+                                    workspace.show_hosted_panel(panel_id, true, window, cx);
+                                } else {
+                                    workspace.hide_hosted_panel(panel_id, window, cx);
+                                }
+                            })
+                            .ok();
+                    }
+                    PanelEvent::ZoomIn | PanelEvent::ZoomOut
+                        if this.is_popped_out(panel.entity_id()) => {}
                     PanelEvent::ZoomIn => {
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
@@ -806,7 +862,7 @@ impl Dock {
 
         self.replay_pending_serialized_state(window, cx);
 
-        if panel.read(cx).starts_open(window, cx) {
+        if panel.read(cx).starts_open(window, cx) && !self.is_popped_out(panel.entity_id()) {
             self.activate_panel_internal(index, window, cx);
             self.set_open_internal(true, window, cx);
         }
@@ -862,12 +918,18 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut visible = serialized.visible;
         if let Some(active_panel) = serialized
             .active_panel
             .as_deref()
             .filter(|_| serialized.visible)
             && let Some(idx) = self.panel_index_for_persistent_name(active_panel, cx)
         {
+            // The panel that was open here now has its own window.
+            visible = self
+                .panel_entries
+                .get(idx)
+                .is_some_and(|entry| !self.is_popped_out(entry.panel.panel_id()));
             self.activate_panel_internal(idx, window, cx);
         }
         if serialized.zoom
@@ -875,7 +937,7 @@ impl Dock {
         {
             panel.set_zoomed(true, window, cx)
         }
-        self.set_open_internal(serialized.visible, window, cx);
+        self.set_open_internal(visible, window, cx);
     }
 
     pub(crate) fn finish_restoration(&mut self) {
@@ -932,6 +994,13 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .panel_entries
+            .get(panel_ix)
+            .is_some_and(|entry| self.is_popped_out(entry.panel.panel_id()))
+        {
+            return;
+        }
         if Some(panel_ix) != self.active_panel_index {
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
@@ -1413,6 +1482,7 @@ impl Render for PanelButtons {
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
+                let panel_id = entry.panel.panel_id();
                 let is_active_button = Some(i) == active_index && is_open;
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
@@ -1508,6 +1578,37 @@ impl Render for PanelButtons {
                                                     });
                                                 }
                                             }
+                                        },
+                                    );
+                                }
+                                if let Some(workspace) = workspace_for_menu.upgrade()
+                                    && workspace.read(cx).is_hostable(panel.as_ref())
+                                {
+                                    let is_popped_out = workspace.read(cx).is_popped_out(panel_id);
+                                    let label = if is_popped_out {
+                                        "Move Back to Dock"
+                                    } else {
+                                        "Move to New Window"
+                                    };
+                                    let workspace = workspace.downgrade();
+                                    menu = menu.separator().toggleable_entry(
+                                        label,
+                                        false,
+                                        IconPosition::Start,
+                                        None,
+                                        move |window, cx| {
+                                            workspace
+                                                .update(cx, |workspace, cx| {
+                                                    if is_popped_out {
+                                                        workspace
+                                                            .dock_panel_by_id(panel_id, window, cx);
+                                                    } else {
+                                                        workspace.pop_out_panel_by_id(
+                                                            panel_id, window, cx,
+                                                        );
+                                                    }
+                                                })
+                                                .log_err();
                                         },
                                     );
                                 }

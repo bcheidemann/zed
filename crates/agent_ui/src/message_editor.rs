@@ -1134,11 +1134,10 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.workspace
-            .update(cx, |this, cx| {
-                this.follow(CollaboratorId::Agent, window, cx)
-            })
-            .log_err();
+        workspace::update_in_editor_window(&self.workspace, window, cx, |this, window, cx| {
+            this.follow(CollaboratorId::Agent, window, cx)
+        })
+        .log_err();
 
         self.send(cx);
     }
