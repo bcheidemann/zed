@@ -11,6 +11,12 @@ Every line that differs from upstream is a potential conflict. Before writing co
 * Avoid changing upstream signatures that have many callers. Add a new method or a default trait method instead.
 * Before finishing, review your diff to upstream files and shrink anything that could be smaller.
 
+## Comments
+
+* If no comment is needed, do not add one.
+* Comment only to explain non-obvious code or to warn of a footgun, and keep it short.
+* Do not put the rationale for an implementation or the alternatives considered in code comments. Add them as a comment on the backlog task instead, with `npm run backlog -- task edit TASK-1 --comment "..."`.
+
 ## Do not build what upstream will build
 
 Do not make changes that the Zed team is going to implement, such as adapting to a newer GPUI or other dependency, or a fix or feature that upstream already has planned or in progress. These are certain to conflict.
