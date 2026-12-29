@@ -27,6 +27,8 @@ Your Agent conversation and unsent draft carry over when the panel moves.
 - A panel window belongs to its main window: it is meant to stay in front of it, and closes with it.
 - When you switch projects within a main window, the panel window shows that project's panel.
 - Which panels are in separate windows, and their size, are remembered after a restart. Position and monitor are too, where your desktop allows it.
+- Each project remembers this too, so closing it and opening it again later brings its panel windows back. A panel you moved back to the dock stays docked.
+- If the main window already has panel windows of its own, or you have docked one there, it keeps its own arrangement when you open another project in it.
 - If a monitor is no longer connected, the window is brought back onto one that is.
 
 ## Menu descriptions in narrow windows

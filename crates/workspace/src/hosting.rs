@@ -6,19 +6,22 @@
 //! satellite's `Window`. Workspace operations that need the editor window's
 //! `Window` go through [`update_in_editor_window`].
 //!
-//! Placement belongs to the editor window, not to a project: every workspace in
-//! the window keeps the same panels popped out, and a satellite shows the panel
-//! of whichever workspace is displayed.
+//! Placement belongs to the editor window: every workspace in the window keeps
+//! the same panels popped out, and a satellite shows the panel of whichever
+//! workspace is displayed. Each project also remembers how it was last shown,
+//! which a window without a placement of its own adopts.
 
-use std::{any::TypeId, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{any::TypeId, cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc, time::Duration};
 
 use collections::{HashMap, HashSet};
+use db::kvp::KeyValueStore;
 use gpui::{
     Action, AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, Decorations, Entity,
     EntityId, FocusHandle, Focusable, Global, MouseButton, PlatformDisplay, Render, Subscription,
     Task, WeakEntity, Window, WindowBounds, WindowHandle, WindowId, WindowKind, actions, point,
     size,
 };
+use serde::{Deserialize, Serialize};
 use theme::{CLIENT_SIDE_DECORATION_ROUNDING, ClientDecorationsExt as _};
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -26,8 +29,8 @@ use uuid::Uuid;
 
 use crate::{
     CloseWindow, ModalLayer, MultiWorkspace, Panel, PanelHandle, ToastLayer, Workspace,
-    client_side_decorations, dispatch_action_sequence, persistence::model::SerializedSatellite,
-    toggle_full_screen,
+    client_side_decorations, dispatch_action_sequence, path_list::PathList,
+    persistence::model::SerializedSatellite, toggle_full_screen,
 };
 use zed_actions::{Minimize, ToggleFullScreen, Zoom};
 
@@ -169,6 +172,8 @@ pub(crate) type WindowHosting = Rc<RefCell<Layout>>;
 pub(crate) struct Layout {
     editor_window: Option<AnyWindowHandle>,
     surfaces: Vec<Surface>,
+    /// Set once the user docks a panel here, which leaves no surface behind.
+    docked_here: bool,
 }
 
 /// A popped out panel of an editor window, identified by its panel key.
@@ -213,22 +218,60 @@ impl Layout {
             .collect()
     }
 
-    /// Adopts the placement saved for this window in an earlier session.
-    pub(crate) fn restore(&mut self, satellites: &[SerializedSatellite]) {
+    /// Whether the window keeps its own placement, whatever project it shows.
+    pub(crate) fn has_own_placement(&self) -> bool {
+        self.docked_here || !self.surfaces.is_empty()
+    }
+
+    /// Replaces the placement with a saved one. Returns the satellites that no
+    /// longer belong, for the caller to close.
+    #[must_use]
+    pub(crate) fn restore(
+        &mut self,
+        satellites: &[SerializedSatellite],
+    ) -> Vec<WindowHandle<SatelliteWindow>> {
+        let mut previous = std::mem::take(&mut self.surfaces);
+        let mut stale = Vec::new();
         for satellite in satellites {
             for key in &satellite.panels {
-                if self.surface(key).is_none() {
-                    self.surfaces.push(Surface {
+                if self.surface(key).is_some() {
+                    continue;
+                }
+                let mut surface = match previous.iter().position(|surface| surface.key == *key) {
+                    Some(index) => previous.swap_remove(index),
+                    None => Surface {
                         key: key.clone().into(),
-                        visible: satellite.visible,
-                        bounds: satellite.bounds.clone().map(Into::into),
-                        display: satellite.display,
+                        visible: false,
+                        bounds: None,
+                        display: None,
                         focus_on_open: false,
                         state: SatelliteState::Hidden,
-                    });
+                    },
+                };
+                surface.visible = satellite.visible;
+                match &surface.state {
+                    SatelliteState::Shown(shown) if !surface.visible => {
+                        stale.push(shown.window);
+                        surface.state = SatelliteState::Hidden;
+                    }
+                    SatelliteState::Shown(_) => {}
+                    SatelliteState::Hidden | SatelliteState::Opening => {
+                        surface.bounds = satellite.bounds.clone().map(Into::into);
+                        surface.display = satellite.display;
+                    }
                 }
+                self.surfaces.push(surface);
             }
         }
+        stale.extend(
+            previous
+                .into_iter()
+                .filter_map(|surface| match surface.state {
+                    SatelliteState::Shown(satellite) => Some(satellite.window),
+                    SatelliteState::Hidden | SatelliteState::Opening => None,
+                }),
+        );
+        stale
     }
 
     fn surface(&self, key: &str) -> Option<&Surface> {
@@ -251,6 +294,97 @@ impl Layout {
                 _ => None,
             })
     }
+}
+
+/// How a project's panels were last placed, for windows that open it later.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct ProjectPlacement {
+    pub(crate) satellites: Vec<SerializedSatellite>,
+    /// Panels the user docked. Showing the project in a window that has them
+    /// popped out does not undo that.
+    docked: BTreeSet<String>,
+}
+
+impl ProjectPlacement {
+    /// Records what a window showed for the project. Panels that the window does
+    /// not have popped out are not forgotten: only docking them does that.
+    pub(crate) fn show(&mut self, satellites: Vec<SerializedSatellite>) {
+        for satellite in satellites {
+            if satellite.panels.iter().any(|key| self.docked.contains(key)) {
+                continue;
+            }
+            self.forget(&satellite.panels);
+            self.satellites.push(satellite);
+        }
+    }
+
+    fn forget(&mut self, keys: &[String]) {
+        self.satellites
+            .retain(|satellite| !satellite.panels.iter().any(|key| keys.contains(key)));
+    }
+
+    /// Records that the user docked the panel, or popped it out again.
+    pub(crate) fn set_docked(&mut self, key: &str, docked: bool) {
+        if docked {
+            self.forget(&[key.to_string()]);
+            self.docked.insert(key.to_string());
+        } else {
+            self.docked.remove(key);
+        }
+    }
+}
+
+const PROJECT_PLACEMENT_NAMESPACE: &str = "project_satellites";
+
+/// Records by project, as last written. Reading the database alone could miss a
+/// write that is still queued.
+#[derive(Default)]
+struct ProjectPlacements(HashMap<String, String>);
+
+impl Global for ProjectPlacements {}
+
+fn stored_project_placement(project: &str, cx: &App) -> Option<String> {
+    cx.try_global::<ProjectPlacements>()
+        .and_then(|placements| placements.0.get(project).cloned())
+        .or_else(|| {
+            KeyValueStore::global(cx)
+                .scoped(PROJECT_PLACEMENT_NAMESPACE)
+                .read(project)
+                .log_err()
+                .flatten()
+        })
+}
+
+pub(crate) fn project_placement(project: &str, cx: &App) -> ProjectPlacement {
+    stored_project_placement(project, cx)
+        .and_then(|json| serde_json::from_str(&json).log_err())
+        .unwrap_or_default()
+}
+
+pub(crate) fn update_project_placement(
+    project: String,
+    cx: &mut App,
+    update: impl FnOnce(&mut ProjectPlacement),
+) -> Task<()> {
+    let stored = stored_project_placement(&project, cx);
+    let mut placement = project_placement(&project, cx);
+    update(&mut placement);
+    let Some(json) = serde_json::to_string(&placement).log_err() else {
+        return Task::ready(());
+    };
+    if stored.as_ref() == Some(&json) {
+        return Task::ready(());
+    }
+    cx.default_global::<ProjectPlacements>()
+        .0
+        .insert(project.clone(), json.clone());
+    let kvp = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        kvp.scoped(PROJECT_PLACEMENT_NAMESPACE)
+            .write(project, json)
+            .await
+            .log_err();
+    })
 }
 
 #[derive(Default)]
@@ -383,7 +517,7 @@ pub(crate) fn init(cx: &mut App) {
                             .map(|surface| surface.key.clone())
                             .collect::<Vec<_>>();
                         for key in keys {
-                            workspace.dock_surface(&key, window, cx);
+                            workspace.dock_surface(&key, true, window, cx);
                         }
                     }))
                 },
@@ -539,6 +673,7 @@ impl Workspace {
         }
         self.sync_hosted_panels(window, cx);
         self.show_hosted_panel(panel_id, true, window, cx);
+        self.record_panel_choice(panel.panel_key(), false, cx);
         self.save_hosting(cx);
         self.serialize_workspace(window, cx);
         cx.notify();
@@ -669,11 +804,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(key) = self.popped_out_key(panel_id) {
-            self.dock_surface(key, window, cx);
+            self.dock_surface(key, true, window, cx);
         }
     }
 
-    fn dock_surface(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// `by_user` is false when docking is only a fallback, which is not to be
+    /// remembered as the user's choice.
+    fn dock_surface(
+        &mut self,
+        key: &str,
+        by_user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor_window) = self.hosting.layout.borrow().editor_window else {
             return;
         };
@@ -683,8 +826,9 @@ impl Workspace {
             cx.defer(move |cx| {
                 editor_window
                     .update(cx, |_, window, cx| {
-                        workspace
-                            .update(cx, |workspace, cx| workspace.dock_surface(&key, window, cx))
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.dock_surface(&key, by_user, window, cx)
+                        })
                     })
                     .and_then(|result| result)
                     .log_err();
@@ -701,6 +845,7 @@ impl Workspace {
             else {
                 return;
             };
+            layout.docked_here |= by_user;
             layout.surfaces.remove(index)
         };
         let panel = self.popped_out_panel_for_key(&surface.key);
@@ -723,6 +868,9 @@ impl Workspace {
             }
             window.activate_window();
             panel.activation_focus_handle(cx).focus(window, cx);
+        }
+        if by_user {
+            self.record_panel_choice(key, true, cx);
         }
         self.save_hosting(cx);
         self.serialize_workspace(window, cx);
@@ -913,6 +1061,33 @@ impl Workspace {
             .and_then(|window| layout.satellite_for(window))
             .map_or(&self.toast_layer, |satellite| &satellite.toast_layer)
             .clone()
+    }
+
+    /// What the project's placement is saved under: the host and root paths, as
+    /// for the workspace itself.
+    pub(crate) fn placement_key(&self, cx: &App) -> Option<String> {
+        let paths = PathList::new(&self.root_paths(cx));
+        let project = self.project().read(cx);
+        if paths.is_empty() || project.is_via_collab() {
+            return None;
+        }
+        let host = project
+            .remote_connection_options(cx)
+            .map(remote::RemoteConnectionIdentity::from);
+        Some(format!("{host:?}\n{}", paths.serialize().paths))
+    }
+
+    fn record_panel_choice(&self, key: &str, docked: bool, cx: &mut Context<Self>) {
+        if let Some(multi_workspace) = self.multi_workspace().cloned() {
+            let key = key.to_string();
+            cx.defer(move |cx| {
+                multi_workspace
+                    .update(cx, |multi_workspace, cx| {
+                        multi_workspace.record_panel_choice(&key, docked, cx)
+                    })
+                    .log_err();
+            });
+        }
     }
 
     fn save_hosting(&self, cx: &mut Context<Self>) {
@@ -1215,8 +1390,9 @@ fn satellite_opened(
                 .update(cx, |_, window, cx| {
                     multi_workspace.update(cx, |multi_workspace, cx| {
                         let workspace = multi_workspace.workspace().clone();
-                        workspace
-                            .update(cx, |workspace, cx| workspace.dock_surface(key, window, cx));
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.dock_surface(key, false, window, cx)
+                        });
                     })
                 })
                 .and_then(|result| result)
@@ -1482,7 +1658,9 @@ impl SatelliteWindow {
                         return;
                     };
                     let workspace = multi_workspace.read(cx).workspace().clone();
-                    workspace.update(cx, |workspace, cx| workspace.dock_surface(&key, window, cx));
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.dock_surface(&key, true, window, cx)
+                    });
                 })
                 .log_err();
         });
@@ -1591,6 +1769,7 @@ mod tests {
     use gpui::{Focusable, TestAppContext, VisualTestContext};
     use project::Project;
     use settings::SettingsStore;
+    use util::path;
 
     use super::*;
     use crate::{
@@ -2112,6 +2291,161 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         }
+    }
+
+    /// Opens a folder the way recent projects, the CLI and the open dialog do, in
+    /// a new window unless one is given.
+    async fn open_project(
+        path: &str,
+        window: Option<AnyWindowHandle>,
+        app_state: &Arc<crate::AppState>,
+        cx: &mut TestAppContext,
+    ) -> Test {
+        let window = window.and_then(|window| window.downcast::<MultiWorkspace>());
+        let options = crate::OpenOptions {
+            requesting_window: window,
+            open_mode: if window.is_some() {
+                crate::OpenMode::Activate
+            } else {
+                crate::OpenMode::NewWindow
+            },
+            ..Default::default()
+        };
+        let result = cx
+            .update(|cx| crate::open_paths(&[path.into()], app_state.clone(), options, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let mut test = Test {
+            workspace: result.workspace.clone(),
+            panel: cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx)),
+            editor: result.window.into(),
+            action_windows: Default::default(),
+        };
+        test.panel = test.add_panel(&result.workspace, cx);
+        test
+    }
+
+    async fn project_app_state(paths: &[&str], cx: &mut TestAppContext) -> Arc<crate::AppState> {
+        let app_state = cx.update(|cx| {
+            let app_state = crate::AppState::test(cx);
+            super::init(cx);
+            app_state
+        });
+        for path in paths {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(path, serde_json::json!({}))
+                .await;
+        }
+        app_state
+    }
+
+    fn close(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn is_popped_out(test: &Test, cx: &mut TestAppContext) -> bool {
+        test.workspace.read_with(cx, |workspace, _| {
+            workspace.is_panel_popped_out::<TestPanel>()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_reopened_project_gets_its_placement_back(cx: &mut TestAppContext) {
+        let (first, second) = (path!("/reopen/first"), path!("/reopen/second"));
+        let app_state = project_app_state(&[first, second], cx).await;
+        let other = open_project(second, None, &app_state, cx).await;
+        let project = open_project(first, None, &app_state, cx).await;
+
+        let satellite = project.pop_out(cx);
+        cx.simulate_window_resize(satellite, size(px(640.), px(500.)));
+        cx.executor().advance_clock(SAVE_BOUNDS_DEBOUNCE);
+        cx.run_until_parked();
+        close(project.editor, cx);
+        assert!(!is_popped_out(&other, cx));
+
+        let project = open_project(first, None, &app_state, cx).await;
+        let satellite = project.satellite(cx).expect("the satellite should reopen");
+        cx.update_window(satellite, |_, window, _| {
+            assert_eq!(window.viewport_size(), size(px(640.), px(500.)));
+        })
+        .unwrap();
+
+        project.dispatch(satellite, CloseWindow, cx);
+        close(project.editor, cx);
+        let project = open_project(first, None, &app_state, cx).await;
+        assert!(is_popped_out(&project, cx));
+        assert_eq!(project.satellite(cx), None, "it was not visible");
+        close(project.editor, cx);
+
+        // A window with no placement of its own takes the project's.
+        let project = open_project(first, Some(other.editor), &app_state, cx).await;
+        assert!(is_popped_out(&project, cx));
+
+        project.update(cx, |workspace, window, cx| {
+            workspace.dock_panel::<TestPanel>(window, cx)
+        });
+        close(project.editor, cx);
+        let project = open_project(first, None, &app_state, cx).await;
+        assert!(!is_popped_out(&project, cx));
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_docked_project_stays_docked_after_visiting_other_windows(
+        cx: &mut TestAppContext,
+    ) {
+        let (docked, popped) = (path!("/visit/docked"), path!("/visit/popped"));
+        let app_state = project_app_state(&[docked, popped], cx).await;
+
+        let project = open_project(docked, None, &app_state, cx).await;
+        project.pop_out(cx);
+        project.update(cx, |workspace, window, cx| {
+            workspace.dock_panel::<TestPanel>(window, cx)
+        });
+        close(project.editor, cx);
+
+        let other = open_project(popped, None, &app_state, cx).await;
+        other.pop_out(cx);
+        let visit = open_project(docked, Some(other.editor), &app_state, cx).await;
+        assert!(
+            visit.satellite(cx).is_some(),
+            "switching projects keeps the satellite showing"
+        );
+        close(visit.editor, cx);
+
+        let project = open_project(docked, None, &app_state, cx).await;
+        assert!(!is_popped_out(&project, cx));
+    }
+
+    #[gpui::test]
+    async fn test_window_placement_overrides_project_placement(cx: &mut TestAppContext) {
+        let path = path!("/precedence/project");
+        let app_state = project_app_state(&[path], cx).await;
+        let project = open_project(path, None, &app_state, cx).await;
+        project.pop_out(cx);
+        close(project.editor, cx);
+
+        let project = open_project(path, None, &app_state, cx).await;
+        assert_eq!(cx.windows().len(), 2);
+        // As session restore does for a window that had nothing popped out.
+        project
+            .editor
+            .downcast::<MultiWorkspace>()
+            .unwrap()
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.restore_satellites(&[], window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(!is_popped_out(&project, cx));
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(pinned_window(&project.panel, cx), None);
     }
 
     #[test]

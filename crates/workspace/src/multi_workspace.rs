@@ -25,7 +25,7 @@ use ui::{ContextMenu, right_click_menu};
 
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
-use crate::hosting::{Layout, WindowHosting};
+use crate::hosting::{Layout, WindowHosting, project_placement, update_project_placement};
 use crate::open_remote_project_with_existing_connection;
 use crate::persistence::model::SerializedSatellite;
 use crate::{
@@ -413,7 +413,7 @@ impl MultiWorkspace {
                 cx,
             );
         });
-        Self {
+        let mut this = Self {
             window_id: window.window_handle().window_id(),
             held: vec![HeldWorkspace {
                 workspace,
@@ -431,7 +431,9 @@ impl MultiWorkspace {
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
-        }
+        };
+        this.adopt_project_placement(cx);
+        this
     }
 
     pub fn register_sidebar<T: Sidebar>(&mut self, sidebar: Entity<T>, cx: &mut Context<Self>) {
@@ -1494,6 +1496,8 @@ impl MultiWorkspace {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
+        self.adopt_project_placement(cx);
+
         // The platform window is shared across all workspaces in this window.
         // The previously-active workspace left the title and edited indicator
         // reflecting its own state, so re-apply them from the newly-active
@@ -1612,26 +1616,79 @@ impl MultiWorkspace {
             sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
             satellites: self.hosting.borrow().serialized(),
         };
+        let project_write = self
+            .workspace()
+            .read(cx)
+            .placement_key(cx)
+            .filter(|_| !state.satellites.is_empty())
+            .map(|project| {
+                let satellites = state.satellites.clone();
+                update_project_placement(project, cx, |placement| placement.show(satellites))
+            });
         let window_id = self.window_id;
         let kvp = db::kvp::KeyValueStore::global(cx);
         async move {
-            crate::persistence::write_multi_workspace_state(&kvp, window_id, state).await;
+            let window_write =
+                crate::persistence::write_multi_workspace_state(&kvp, window_id, state);
+            futures::future::join(
+                window_write,
+                futures::future::OptionFuture::from(project_write),
+            )
+            .await;
         }
     }
 
-    /// Pops panels out again as they were in an earlier session. Panels that
-    /// have not loaded yet follow when they are added.
+    /// Gives a window that has no placement of its own that of the project it
+    /// shows.
+    fn adopt_project_placement(&mut self, cx: &mut Context<Self>) {
+        if self.hosting.borrow().has_own_placement() {
+            return;
+        }
+        let Some(project) = self.workspace().read(cx).placement_key(cx) else {
+            return;
+        };
+        let satellites = project_placement(&project, cx).satellites;
+        let stale = self.hosting.borrow_mut().restore(&satellites);
+        debug_assert!(stale.is_empty(), "there were no satellites to replace");
+    }
+
+    /// Docking applies to the window, so to every project in it. Popping out is
+    /// only remembered for the project it was done in.
+    pub(crate) fn record_panel_choice(&mut self, key: &str, docked: bool, cx: &mut Context<Self>) {
+        let workspaces = if docked {
+            self.workspaces().cloned().collect()
+        } else {
+            vec![self.workspace().clone()]
+        };
+        for workspace in workspaces {
+            if let Some(project) = workspace.read(cx).placement_key(cx) {
+                update_project_placement(project, cx, |placement| {
+                    placement.set_docked(key, docked)
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Puts panels where they were for this window in an earlier session, which
+    /// overrides what the project remembers. Panels that have not loaded yet
+    /// follow when they are added.
     pub(crate) fn restore_satellites(
         &mut self,
         satellites: &[SerializedSatellite],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hosting.borrow_mut().restore(satellites);
+        let stale = self.hosting.borrow_mut().restore(satellites);
         self.workspace().clone().update(cx, |workspace, cx| {
             workspace.sync_hosted_panels(window, cx);
             workspace.sync_satellites(cx);
         });
+        for satellite in stale {
+            satellite
+                .update(cx, |_, window, _| window.remove_window())
+                .log_err();
+        }
         self.serialize(cx);
     }
 

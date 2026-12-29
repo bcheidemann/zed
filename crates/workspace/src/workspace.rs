@@ -11266,13 +11266,11 @@ pub async fn apply_restored_multiworkspace_state(
             .ok();
     }
 
-    if !satellites.is_empty() {
-        window_handle
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.restore_satellites(satellites, window, cx);
-            })
-            .ok();
-    }
+    window_handle
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.restore_satellites(satellites, window, cx);
+        })
+        .ok();
 
     if let Some(sidebar_state) = sidebar_state {
         window_handle
