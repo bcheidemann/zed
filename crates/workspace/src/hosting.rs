@@ -168,9 +168,6 @@ pub(crate) type WindowHosting = Rc<RefCell<Layout>>;
 pub(crate) struct Layout {
     editor_window: Option<AnyWindowHandle>,
     surfaces: Vec<Surface>,
-    /// Set whenever a satellite is brought forward, so that forwarding an action
-    /// does not then bring the editor window in front of it.
-    activated_satellite: bool,
 }
 
 /// A popped out panel of an editor window, identified by its panel key.
@@ -617,13 +614,11 @@ impl Workspace {
         }
         let layout = self.hosting.layout.clone();
         let mut layout = layout.borrow_mut();
-        let mut activated_satellite = false;
         for surface in &mut layout.surfaces {
             let panel = self.popped_out_panel_for_key(&surface.key);
             match &surface.state {
                 SatelliteState::Hidden if surface.visible && panel.is_some() => {
                     surface.state = SatelliteState::Opening;
-                    activated_satellite |= surface.focus_on_open;
                     let workspace = cx.entity();
                     let key = surface.key.clone();
                     // Opening a window draws it immediately, which reads the workspace.
@@ -643,7 +638,6 @@ impl Workspace {
                 SatelliteState::Hidden | SatelliteState::Opening => {}
             }
         }
-        layout.activated_satellite |= activated_satellite;
     }
 
     fn satellite_content(
@@ -753,19 +747,14 @@ impl Workspace {
         let layout = self.hosting.layout.clone();
         let became_visible = {
             let mut layout = layout.borrow_mut();
-            let mut brought_forward = false;
             let Some(surface) = layout.surface_mut(panel.panel_key()) else {
                 return;
             };
             let became_visible = !std::mem::replace(&mut surface.visible, true);
             match &surface.state {
                 SatelliteState::Hidden => surface.focus_on_open = focus,
-                SatelliteState::Opening => {
-                    surface.focus_on_open |= focus;
-                    brought_forward = focus;
-                }
+                SatelliteState::Opening => surface.focus_on_open |= focus,
                 SatelliteState::Shown(satellite) if focus => {
-                    brought_forward = true;
                     let focus_handle = panel.activation_focus_handle(cx);
                     let satellite = satellite.window;
                     // Deferred because the caller may be running in the editor
@@ -781,7 +770,6 @@ impl Workspace {
                 }
                 SatelliteState::Shown(_) => {}
             }
-            layout.activated_satellite |= brought_forward;
             became_visible
         };
         self.sync_satellites(cx);
@@ -1076,7 +1064,7 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
                 satellite.set_content(Some(content), window, cx)
             });
             window.on_unhandled_action(move |action, _, cx| {
-                if forward_to_editor(&layout, editor_window, action, cx) {
+                if forward_to_editor(editor_window, action, cx) {
                     cx.stop_propagation();
                 }
             });
@@ -1162,7 +1150,6 @@ fn satellite_opened(
 /// brings that window forward. Returns false if the editor window cannot
 /// handle it either.
 fn forward_to_editor(
-    layout: &WindowHosting,
     editor_window: AnyWindowHandle,
     action: &dyn Action,
     cx: &mut App,
@@ -1173,19 +1160,16 @@ fn forward_to_editor(
         return false;
     }
     let action = action.boxed_clone();
-    let layout = layout.clone();
     editor_window
         .update(cx, |_, window, cx| {
             if !window.is_action_available(action.as_ref(), cx) {
                 return false;
             }
-            layout.borrow_mut().activated_satellite = false;
+            // Activation has to be requested before the action runs, so that
+            // whatever it opens or brings forward (a settings window, a
+            // satellite) ends up in front of the editor window.
+            window.activate_window();
             window.dispatch_action(action, cx);
-            window.defer(cx, move |window, _| {
-                if !layout.borrow().activated_satellite {
-                    window.activate_window();
-                }
-            });
             true
         })
         .unwrap_or(false)
@@ -1539,7 +1523,7 @@ mod tests {
         dock::test::{TestPanel, ToggleTestPanel},
     };
 
-    actions!(hosting_test, [RecordWindow]);
+    actions!(hosting_test, [RecordWindow, ShowDialog]);
 
     impl Hostable for TestPanel {
         fn view_entities(&self, _: &App) -> Vec<EntityId> {
@@ -1741,6 +1725,51 @@ mod tests {
         test.dispatch(satellite, RecordWindow, cx);
         assert_eq!(*test.action_windows.borrow(), [test.editor]);
         assert!(test.is_active(test.editor, cx));
+    }
+
+    #[gpui::test]
+    async fn test_windows_shown_by_forwarded_actions_stay_in_front(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+        let dialog = Rc::new(RefCell::new(None::<AnyWindowHandle>));
+        test.update(cx, {
+            let dialog = dialog.clone();
+            move |workspace, _, cx| {
+                workspace.register_action(move |_, _: &ShowDialog, _, cx| {
+                    // Like the settings window: brought forward right away if it
+                    // is open, and otherwise opened once the workspace is free.
+                    let existing = *dialog.borrow();
+                    if let Some(existing) = existing {
+                        existing
+                            .update(cx, |_, window, _| window.activate_window())
+                            .log_err();
+                        return;
+                    }
+                    let dialog = dialog.clone();
+                    cx.defer(move |cx| {
+                        let window = cx.open_window(Default::default(), |window, cx| {
+                            window.activate_window();
+                            cx.new(|_| gpui::Empty)
+                        });
+                        cx.spawn(async move |_| {
+                            *dialog.borrow_mut() = window.await.log_err().map(Into::into);
+                        })
+                        .detach();
+                    });
+                });
+                cx.notify();
+            }
+        });
+
+        // Once to open the window, and again with it already open.
+        for _ in 0..2 {
+            cx.update_window(satellite, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            test.dispatch(satellite, ShowDialog, cx);
+            let dialog = dialog.borrow().expect("the window should have opened");
+            assert!(test.is_active(dialog, cx));
+        }
     }
 
     #[gpui::test]
