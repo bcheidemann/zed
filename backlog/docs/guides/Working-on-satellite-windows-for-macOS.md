@@ -22,6 +22,8 @@ Panels can be popped out into "satellite windows" that stay with their editor wi
 
 ## Setup
 
+For tasks, run `npm install` once, then `npm run backlog -- task list --plain`. Backlog.md is installed locally, not globally.
+
 You need Xcode with the Metal toolchain, `cmake` and `rustup`. Use `cargo run`, and `./script/clippy` for linting. Testing Finder and Dock opening needs a bundled app from `script/bundle-mac`.
 
 The findings in these tasks come from reading code. Nothing has been built or run on a Mac, and line counts are rough estimates.
