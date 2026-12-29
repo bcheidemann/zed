@@ -33,3 +33,16 @@ Open PRs in `bcheidemann/zed` against `ben/main`, never against `zed-industries/
 ## Features
 
 When you add or change something a user of the fork would notice, update `FEATURES.md`.
+
+## Backlog
+
+Planned work is tracked with [Backlog.md](https://github.com/MrLesk/Backlog.md) in `backlog/`. Run `npm install` once, then use the local copy:
+
+```sh
+npm run backlog -- task list --plain
+npm run backlog -- task TASK-1 --plain
+```
+
+* Before picking up a task, read it, the documents it links and check that its dependencies are done.
+* Create and update tasks through the CLI rather than by editing the files. `npm run backlog -- task edit --help` lists the options.
+* Keep the task you are working on current: set it to `In Progress` when you start, record results in it, and set it to `Done` only when its acceptance criteria are met.
