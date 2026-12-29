@@ -38,6 +38,12 @@ pub struct ChangeKeybinding {
 actions!(
     zed,
     [
+        /// Minimizes the current window.
+        Minimize,
+        /// Toggles fullscreen mode.
+        ToggleFullScreen,
+        /// Zooms the window.
+        Zoom,
         /// Opens the settings editor.
         #[action(deprecated_aliases = ["zed_actions::OpenSettingsEditor"])]
         OpenSettings,

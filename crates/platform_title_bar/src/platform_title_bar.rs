@@ -15,7 +15,7 @@ use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
+use workspace::{MultiWorkspace, SatelliteTitleBar, SidebarRenderState, SidebarSide};
 
 use crate::platforms::{platform_linux, platform_windows};
 
@@ -149,6 +149,17 @@ impl PlatformTitleBar {
 
     pub fn init(cx: &mut App) {
         SystemWindowTabs::init(cx);
+        workspace::set_satellite_title_bar(Self::satellite, cx);
+    }
+
+    fn satellite(cx: &mut App) -> SatelliteTitleBar {
+        let title_bar = cx.new(|cx| {
+            PlatformTitleBar::new("satellite-title-bar", cx).without_system_window_tabs()
+        });
+        Box::new(move |children, cx| {
+            title_bar.update(cx, |title_bar, _| title_bar.set_children(children));
+            title_bar.clone().into_any_element()
+        })
     }
 
     fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {

@@ -32,8 +32,9 @@ mod workspace_settings;
 
 pub use dock::Panel;
 pub use hosting::{
-    Hostable, MovePanelToDock, MovePanelToWindow, SatelliteWindow, editor_window_for,
-    focus_where_hosted, in_editor_window, is_editor_or_satellite_active, reveal_in_editor_window,
+    Hostable, MovePanelToDock, MovePanelToWindow, PanelWindowButton, SatelliteTitleBar,
+    SatelliteWindow, editor_window_for, focus_where_hosted, in_editor_window,
+    is_editor_or_satellite_active, reveal_in_editor_window, set_satellite_title_bar,
     update_in_editor_window, update_where_hosted,
 };
 pub use multi_workspace::{
@@ -155,7 +156,7 @@ pub use toolbar::{
     PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
 };
 pub use ui;
-use ui::{Window, prelude::*};
+use ui::{PlatformStyle, Window, prelude::*};
 use url::Url;
 use util::{
     ResultExt, TryFutureExt,
@@ -8636,13 +8637,7 @@ impl Workspace {
             .is_some_and(|item| !item.capability(cx).editable());
 
         self.add_workspace_actions_listeners(div, window, cx)
-            .on_action(cx.listener(
-                |_workspace, action_sequence: &settings::ActionSequence, window, cx| {
-                    for action in &action_sequence.0 {
-                        window.dispatch_action(action.boxed_clone(), cx);
-                    }
-                },
-            ))
+            .on_action(dispatch_action_sequence)
             .on_action(cx.listener(Self::close_inactive_items_and_panes))
             .on_action(cx.listener(Self::close_all_items_and_panes))
             .on_action(cx.listener(Self::close_item_in_all_panes))
@@ -12904,6 +12899,29 @@ fn parse_pixel_size_env_var(value: &str) -> Option<Size<Pixels>> {
     let width: usize = parts.next()?.parse().ok()?;
     let height: usize = parts.next()?.parse().ok()?;
     Some(size(px(width as f32), px(height as f32)))
+}
+
+fn dispatch_action_sequence(
+    sequence: &settings::ActionSequence,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for action in &sequence.0 {
+        window.dispatch_action(action.boxed_clone(), cx);
+    }
+}
+
+pub fn toggle_full_screen(window: &mut Window, cx: &mut App) {
+    let use_simple_fullscreen = PlatformStyle::platform() == PlatformStyle::Mac
+        && (window.is_simple_fullscreen()
+            || (!window.is_fullscreen()
+                && WorkspaceSettings::get_global(cx).fullscreen_mode
+                    == settings::FullscreenMode::Simple));
+    if use_simple_fullscreen {
+        window.toggle_simple_fullscreen();
+    } else {
+        window.toggle_fullscreen();
+    }
 }
 
 /// Add client-side decorations (rounded corners, shadows, resize handling) when

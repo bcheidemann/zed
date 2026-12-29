@@ -1591,8 +1591,12 @@ impl Render for PanelButtons {
                                         "Move to New Window"
                                     };
                                     let workspace = workspace.downgrade();
-                                    menu =
-                                        menu.separator().entry(label, None, move |window, cx| {
+                                    menu = menu.separator().toggleable_entry(
+                                        label,
+                                        false,
+                                        IconPosition::Start,
+                                        None,
+                                        move |window, cx| {
                                             workspace
                                                 .update(cx, |workspace, cx| {
                                                     if is_popped_out {
@@ -1605,7 +1609,8 @@ impl Render for PanelButtons {
                                                     }
                                                 })
                                                 .log_err();
-                                        });
+                                        },
+                                    );
                                 }
                                 if let Some(hide) = panel_hide {
                                     menu = crate::status_bar::add_hide_button_entry(

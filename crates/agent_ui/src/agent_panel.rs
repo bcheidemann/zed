@@ -98,8 +98,8 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, Hostable, MultiWorkspace, PathList,
-    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    CollaboratorId, DraggedSelection, DraggedTab, Hostable, MultiWorkspace, PanelWindowButton,
+    PathList, SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
     WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
@@ -5125,7 +5125,9 @@ pub enum AgentPanelEvent {
     ThreadInteracted { thread_id: ThreadId },
 }
 
-impl Hostable for AgentPanel {}
+impl Hostable for AgentPanel {
+    const HAS_WINDOW_BUTTON: bool = true;
+}
 
 impl EventEmitter<PanelEvent> for AgentPanel {}
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
@@ -6323,6 +6325,13 @@ impl AgentPanel {
                 this.toggle_zoom(&ToggleZoom, window, cx);
             }));
 
+        // A satellite has no dock to take over, so there the window controls
+        // stand in for full screen.
+        let is_popped_out = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).is_panel_popped_out::<AgentPanel>());
+
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
 
         let base_container = h_flex()
@@ -6392,7 +6401,11 @@ impl AgentPanel {
                         .gap_1()
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
+                        .child(PanelWindowButton::new(
+                            self.workspace.clone(),
+                            cx.entity_id(),
+                        ))
+                        .when(!is_popped_out, |this| this.child(full_screen_button))
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -15455,6 +15468,42 @@ mod tests {
         });
         assert!(message_editor_focused(&panel, editor_window, &mut cx));
         check(&mut cx, ThreadStatus::Idle);
+    }
+
+    #[gpui::test]
+    async fn test_toolbar_button_moves_panel_between_windows(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.clone());
+        let is_popped_out = |cx: &mut VisualTestContext| {
+            workspace
+                .read_with(cx, |workspace, _| {
+                    workspace.is_panel_popped_out::<AgentPanel>()
+                })
+                .unwrap()
+        };
+
+        assert!(cx.debug_bounds("ICON-Maximize").is_some());
+        let button = cx.debug_bounds("ICON-ArrowUpRight").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(is_popped_out(&mut cx));
+
+        let satellite = workspace
+            .read_with(&cx, |workspace, _| {
+                workspace.satellite_window::<AgentPanel>()
+            })
+            .unwrap()
+            .unwrap();
+        let mut satellite = VisualTestContext::from_window(satellite, &cx.cx);
+        satellite.run_until_parked();
+        assert!(satellite.debug_bounds("ICON-Maximize").is_none());
+        let button = satellite.debug_bounds("ICON-ThisWindow").unwrap();
+        satellite.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(!is_popped_out(&mut cx));
+        assert_eq!(cx.windows().len(), 1);
+        assert!(cx.debug_bounds("ICON-ArrowUpRight").is_some());
     }
 
     #[gpui::test]

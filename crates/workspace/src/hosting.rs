@@ -14,18 +14,21 @@ use std::{any::TypeId, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use collections::{HashMap, HashSet};
 use gpui::{
-    Action, AnyView, AnyWindowHandle, App, Bounds, Context, Entity, EntityId, FocusHandle,
-    Focusable, Global, MouseButton, Render, Subscription, Task, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowId, WindowKind, actions, size,
+    Action, AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, Decorations, Entity,
+    EntityId, FocusHandle, Focusable, Global, MouseButton, Render, Subscription, Task, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowId, WindowKind, actions, size,
 };
+use theme::{CLIENT_SIDE_DECORATION_ROUNDING, ClientDecorationsExt as _};
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use uuid::Uuid;
 
 use crate::{
     CloseWindow, ModalLayer, MultiWorkspace, Panel, PanelHandle, ToastLayer, Workspace,
-    client_side_decorations, persistence::model::SerializedSatellite,
+    client_side_decorations, dispatch_action_sequence, persistence::model::SerializedSatellite,
+    toggle_full_screen,
 };
+use zed_actions::{Minimize, ToggleFullScreen, Zoom};
 
 actions!(
     workspace,
@@ -41,6 +44,10 @@ actions!(
 ///
 /// Opt in with [`Workspace::register_hostable_panel`].
 pub trait Hostable: Panel {
+    /// Set when the panel renders a [`PanelWindowButton`] itself, so that its
+    /// satellite's title bar does not offer the same thing again.
+    const HAS_WINDOW_BUTTON: bool = false;
+
     /// Views of the panel that it did not create itself. The panel and every
     /// entity it created, directly or indirectly, move with it already. This is
     /// queried again while the panel is hosted.
@@ -55,11 +62,100 @@ pub(crate) type PoppedOutPanels = Rc<RefCell<HashMap<EntityId, Arc<dyn PanelHand
 
 type ViewLister = Rc<dyn Fn(&AnyView, &App) -> Vec<EntityId>>;
 
+#[derive(Clone)]
+struct HostableType {
+    view_lister: ViewLister,
+    has_window_button: bool,
+}
+
+/// Renders a title bar holding the given children.
+pub type SatelliteTitleBar = Box<dyn Fn(Vec<AnyElement>, &mut App) -> AnyElement>;
+
+struct SatelliteTitleBarBuilder(fn(&mut App) -> SatelliteTitleBar);
+
+impl Global for SatelliteTitleBarBuilder {}
+
+/// Sets how satellites build their title bar. The platform title bar lives in a
+/// crate that depends on this one, so it has to be handed in.
+pub fn set_satellite_title_bar(build: fn(&mut App) -> SatelliteTitleBar, cx: &mut App) {
+    cx.set_global(SatelliteTitleBarBuilder(build));
+}
+
+/// A toolbar button that moves a hostable panel into its own window, or back
+/// into its dock. Renders nothing for other panels.
+#[derive(IntoElement)]
+pub struct PanelWindowButton {
+    workspace: WeakEntity<Workspace>,
+    panel_id: EntityId,
+}
+
+impl PanelWindowButton {
+    pub fn new(workspace: WeakEntity<Workspace>, panel_id: EntityId) -> Self {
+        Self {
+            workspace,
+            panel_id,
+        }
+    }
+}
+
+impl RenderOnce for PanelWindowButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            workspace,
+            panel_id,
+        } = self;
+        let state = workspace.upgrade().and_then(|workspace| {
+            let workspace = workspace.read(cx);
+            if workspace.is_popped_out(panel_id) {
+                return Some(true);
+            }
+            workspace
+                .all_docks()
+                .into_iter()
+                .find_map(|dock| dock.read(cx).panel_for_id(panel_id))
+                .filter(|panel| workspace.is_hostable(panel.as_ref()))
+                .map(|_| false)
+        });
+        let Some(is_popped_out) = state else {
+            return gpui::Empty.into_any_element();
+        };
+        let (icon, label, action): (_, _, Box<dyn Action>) = if is_popped_out {
+            (
+                IconName::ThisWindow,
+                "Move Back to Dock",
+                Box::new(MovePanelToDock),
+            )
+        } else {
+            (
+                IconName::ArrowUpRight,
+                "Move to New Window",
+                Box::new(MovePanelToWindow),
+            )
+        };
+        IconButton::new("toggle-panel-window", icon)
+            .icon_size(IconSize::Small)
+            .aria_label(label)
+            .tooltip(move |_, cx| Tooltip::for_action(label, action.as_ref(), cx))
+            .on_click(move |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        if is_popped_out {
+                            workspace.dock_panel_by_id(panel_id, window, cx);
+                        } else {
+                            workspace.pop_out_panel_by_id(panel_id, window, cx);
+                        }
+                    })
+                    .log_err();
+            })
+            .into_any_element()
+    }
+}
+
 const SAVE_BOUNDS_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(crate) struct Hosting {
-    view_listers: HashMap<TypeId, ViewLister>,
+    types: HashMap<TypeId, HostableType>,
     pub(crate) popped_out: PoppedOutPanels,
     pub(crate) layout: WindowHosting,
 }
@@ -178,11 +274,7 @@ pub fn in_editor_window<R>(
     update: impl FnOnce(&mut Window, &mut App) -> R,
 ) -> anyhow::Result<R> {
     let editor_window = editor_window_for(window.window_handle(), cx);
-    if editor_window == window.window_handle() {
-        Ok(update(window, cx))
-    } else {
-        editor_window.update(cx, |_, window, cx| update(window, cx))
-    }
+    update_window_maybe_current(editor_window, window, cx, update)
 }
 
 /// [`update_in_editor_window`], also bringing the editor window forward so that
@@ -259,14 +351,9 @@ pub fn update_in_editor_window<R>(
     cx: &mut App,
     update: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
 ) -> anyhow::Result<R> {
-    let editor_window = editor_window_for(window.window_handle(), cx);
-    if editor_window == window.window_handle() {
+    in_editor_window(window, cx, |window, cx| {
         workspace.update(cx, |workspace, cx| update(workspace, window, cx))
-    } else {
-        editor_window.update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| update(workspace, window, cx))
-        })?
-    }
+    })?
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -318,26 +405,31 @@ fn window_title(panel: &dyn PanelHandle, window: &Window, cx: &App) -> SharedStr
 
 impl Workspace {
     pub fn register_hostable_panel<T: Hostable>(&mut self) {
-        self.hosting.view_listers.insert(
+        self.hosting.types.insert(
             TypeId::of::<T>(),
-            Rc::new(|view: &AnyView, cx: &App| {
-                view.clone()
-                    .downcast::<T>()
-                    .map(|panel| panel.read(cx).view_entities(cx))
-                    .unwrap_or_default()
-            }),
+            HostableType {
+                view_lister: Rc::new(|view: &AnyView, cx: &App| {
+                    view.clone()
+                        .downcast::<T>()
+                        .map(|panel| panel.read(cx).view_entities(cx))
+                        .unwrap_or_default()
+                }),
+                has_window_button: T::HAS_WINDOW_BUTTON,
+            },
         );
     }
 
     pub fn is_hostable(&self, panel: &dyn PanelHandle) -> bool {
-        self.view_lister(panel).is_some()
+        self.hostable_type(panel).is_some()
+    }
+
+    fn hostable_type(&self, panel: &dyn PanelHandle) -> Option<&HostableType> {
+        self.hosting.types.get(&panel.to_any().entity_type())
     }
 
     fn view_lister(&self, panel: &dyn PanelHandle) -> Option<ViewLister> {
-        self.hosting
-            .view_listers
-            .get(&panel.to_any().entity_type())
-            .cloned()
+        self.hostable_type(panel)
+            .map(|hostable| hostable.view_lister.clone())
     }
 
     pub(crate) fn is_popped_out(&self, panel_id: EntityId) -> bool {
@@ -559,8 +651,10 @@ impl Workspace {
         panel: Arc<dyn PanelHandle>,
         cx: &mut Context<Self>,
     ) -> Option<NewContent> {
+        let hostable = self.hostable_type(panel.as_ref())?;
         Some(NewContent {
-            view_lister: self.view_lister(panel.as_ref())?,
+            view_lister: hostable.view_lister.clone(),
+            has_window_button: hostable.has_window_button,
             workspace: cx.entity(),
             panel,
         })
@@ -720,7 +814,8 @@ impl Workspace {
         if let SatelliteState::Shown(satellite) = satellite {
             update_window_maybe_current(satellite.window.into(), window, cx, |window, _| {
                 window.remove_window()
-            });
+            })
+            .log_err();
         }
         self.save_hosting(cx);
     }
@@ -768,7 +863,8 @@ impl Workspace {
         if let Some(SatelliteState::Shown(satellite)) = satellite {
             update_window_maybe_current(satellite.window.into(), window, cx, |window, _| {
                 window.remove_window()
-            });
+            })
+            .log_err();
         }
     }
 
@@ -796,6 +892,7 @@ impl Workspace {
         update_window_maybe_current(satellite.into(), window, cx, |window, cx| {
             window.is_window_active() && focus_handle.contains_focused(window, cx)
         })
+        .log_err()
         .unwrap_or(false)
     }
 
@@ -806,7 +903,8 @@ impl Workspace {
         update_window_maybe_current(editor_window, window, cx, |window, cx| {
             window.activate_window();
             focus_handle.focus(window, cx);
-        });
+        })
+        .log_err();
     }
 
     /// The modal layer of the satellite `window`, or else the workspace's own.
@@ -877,13 +975,11 @@ fn update_window_maybe_current<R>(
     window: &mut Window,
     cx: &mut App,
     update: impl FnOnce(&mut Window, &mut App) -> R,
-) -> Option<R> {
+) -> anyhow::Result<R> {
     if target == window.window_handle() {
-        Some(update(window, cx))
+        Ok(update(window, cx))
     } else {
-        target
-            .update(cx, |_, window, cx| update(window, cx))
-            .log_err()
+        target.update(cx, |_, window, cx| update(window, cx))
     }
 }
 
@@ -964,6 +1060,7 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
     options.focus = focus;
     options.show = true;
     options.owner = Some(editor_window);
+    options.tabbing_identifier = None;
     if let Some(titlebar) = options.titlebar.as_mut() {
         titlebar.title = Some(title);
     }
@@ -1099,6 +1196,7 @@ struct NewContent {
     workspace: Entity<Workspace>,
     panel: Arc<dyn PanelHandle>,
     view_lister: ViewLister,
+    has_window_button: bool,
 }
 
 struct Content {
@@ -1106,6 +1204,7 @@ struct Content {
     panel: Arc<dyn PanelHandle>,
     view_lister: ViewLister,
     pinned: HashSet<EntityId>,
+    has_window_button: bool,
     _observation: Subscription,
 }
 
@@ -1117,6 +1216,7 @@ pub struct SatelliteWindow {
     content: Option<Content>,
     /// Kept while waiting for the displayed workspace to load its panel.
     title: SharedString,
+    title_bar: Option<SatelliteTitleBar>,
     modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
     focus_handle: FocusHandle,
@@ -1166,7 +1266,12 @@ impl SatelliteWindow {
         if focus {
             focus_handle.focus(window, cx);
         }
+        let title_bar = cx
+            .try_global::<SatelliteTitleBarBuilder>()
+            .map(|builder| builder.0)
+            .map(|build| build(cx));
         let this = Self {
+            title_bar,
             layout,
             key,
             editor_window,
@@ -1212,6 +1317,7 @@ impl SatelliteWindow {
                 panel: content.panel,
                 view_lister: content.view_lister,
                 pinned: HashSet::default(),
+                has_window_button: content.has_window_button,
             });
             self.pin_new_views(window, cx);
             panel.set_active(true, window, cx);
@@ -1345,39 +1451,36 @@ impl Render for SatelliteWindow {
             .and_then(|content| content.workspace.upgrade())
             .map(|workspace| workspace.read(cx).key_context(cx))
             .unwrap_or_default();
-        let colors = cx.theme().colors();
-
-        let header = h_flex()
-            .id("satellite-header")
-            .flex_none()
-            .w_full()
-            .h(ui::utils::platform_title_bar_height(window))
-            .px_2()
-            .justify_between()
-            .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.title_bar_background)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .child(Label::new(self.title.clone()).size(LabelSize::Small))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        IconButton::new("move-panel-to-dock", IconName::Minimize)
+        let decorations = window.window_decorations();
+        let show_dock_button = self
+            .content
+            .as_ref()
+            .is_none_or(|content| !content.has_window_button);
+        let header_children = vec![
+            div()
+                .pl_1()
+                .child(Label::new(self.title.clone()).size(LabelSize::Small))
+                .into_any_element(),
+            h_flex()
+                .px_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(show_dock_button, |this| {
+                    this.child(
+                        IconButton::new("move-panel-to-dock", IconName::ThisWindow)
                             .icon_size(IconSize::Small)
                             .tooltip(Tooltip::text("Move Back to Dock"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.move_to_dock(&MovePanelToDock, window, cx)
                             })),
                     )
-                    .child(
-                        IconButton::new("close-satellite", IconName::Close)
-                            .icon_size(IconSize::Small)
-                            .tooltip(Tooltip::text("Close Window"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
-            );
+                })
+                .into_any_element(),
+        ];
+        let header = self
+            .title_bar
+            .as_ref()
+            .map(|title_bar| title_bar(header_children, cx));
+        let colors = cx.theme().colors();
 
         client_side_decorations(
             v_flex()
@@ -1388,20 +1491,31 @@ impl Render for SatelliteWindow {
                 .font(ui_font)
                 .text_color(colors.text)
                 .bg(colors.panel_background)
+                // Children are not clipped to rounded corners, so keep the
+                // panel's own square backgrounds clear of the bottom ones.
+                .map(|this| match decorations {
+                    Decorations::Server => this,
+                    Decorations::Client { tiling } => this
+                        .rounded_client_corners(tiling)
+                        .when(!tiling.bottom, |this| {
+                            this.pb(CLIENT_SIDE_DECORATION_ROUNDING * 0.6)
+                        }),
+                })
                 .on_action(cx.listener(Self::move_to_dock))
                 .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close(window, cx)))
-                .on_action(|sequence: &settings::ActionSequence, window, cx| {
-                    for action in &sequence.0 {
-                        window.dispatch_action(action.boxed_clone(), cx);
-                    }
-                })
-                .child(header)
+                .on_action(|_: &Minimize, window, _| window.minimize_window())
+                .on_action(|_: &Zoom, window, _| window.zoom_window())
+                .on_action(|_: &ToggleFullScreen, window, cx| toggle_full_screen(window, cx))
+                .on_action(dispatch_action_sequence)
+                .children(header)
                 .child(
                     div()
                         .key_context("Dock")
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
+                        .border_t_1()
+                        .border_color(colors.border)
                         .children(self.content.as_ref().map(|content| content.panel.to_any())),
                 )
                 .child(self.modal_layer.clone())
