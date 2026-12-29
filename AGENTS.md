@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This is a fork of Zed. Before doing any work, read and follow [AGENTS.fork.md](./AGENTS.fork.md).
+
 # Rust coding guidelines
 
 * Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.
