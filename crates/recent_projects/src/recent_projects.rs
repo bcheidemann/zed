@@ -347,6 +347,7 @@ pub fn init(cx: &mut App) {
 
         match cx
             .active_window()
+            .map(|window| workspace::editor_window_for(window, cx))
             .and_then(|w| w.downcast::<MultiWorkspace>())
         {
             Some(multi_workspace) => {

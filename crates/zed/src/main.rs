@@ -1456,7 +1456,9 @@ fn restore_errors_message(error_count: usize) -> String {
 }
 
 fn show_toast_in_active_workspace(message: &str, cx: &mut App) -> bool {
-    if let Some(window) = cx.active_window()
+    if let Some(window) = cx
+        .active_window()
+        .map(|window| workspace::editor_window_for(window, cx))
         && let Some(multi_workspace) = window.downcast::<MultiWorkspace>()
     {
         multi_workspace

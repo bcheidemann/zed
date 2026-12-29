@@ -11673,6 +11673,7 @@ pub fn activate_any_workspace_window(cx: &mut AsyncApp) -> Option<WindowHandle<M
     cx.update(|cx| {
         if let Some(workspace_window) = cx
             .active_window()
+            .map(|window| editor_window_for(window, cx))
             .and_then(|window| window.downcast::<MultiWorkspace>())
         {
             return Some(workspace_window);
@@ -11805,6 +11806,7 @@ fn preferred_workspace_target(
 
     let active_window = cx
         .active_window()
+        .map(|window| editor_window_for(window, cx))
         .and_then(|window| window.downcast::<MultiWorkspace>());
 
     if let Some(window) = active_window
@@ -11850,7 +11852,9 @@ pub fn find_existing_workspace(
     cx.update(|cx| {
         let mut existing = None;
         let mut best_match = None;
-        let active_window = cx.active_window();
+        let active_window = cx
+            .active_window()
+            .map(|window| editor_window_for(window, cx));
 
         if open_options.workspace_matching != WorkspaceMatching::None {
             for window in cx
@@ -12163,6 +12167,7 @@ pub fn open_paths(
                 creation_window = cx.update(|cx| {
                     let active_window = cx
                         .active_window()
+                        .map(|window| editor_window_for(window, cx))
                         .and_then(|window| window.downcast::<MultiWorkspace>());
 
                     workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)

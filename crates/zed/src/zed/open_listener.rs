@@ -1008,7 +1008,9 @@ async fn open_local_workspace(
         let add_to_active_window = open_options.workspace_matching
             == workspace::WorkspaceMatching::MatchSubdirectory
             && cx.update(|cx| {
-                let active_window = cx.active_window();
+                let active_window = cx
+                    .active_window()
+                    .map(|window| workspace::editor_window_for(window, cx));
                 workspace::workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                     .any(|window| Some(window.into()) == active_window)
             });

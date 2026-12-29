@@ -1201,28 +1201,28 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
     else {
         return;
     };
-    let display = saved_display.filter(|uuid| {
+    let connected_display = saved_display.and_then(|uuid| {
         cx.displays()
-            .iter()
-            .any(|display| display.uuid().ok() == Some(*uuid))
+            .into_iter()
+            .find(|display| display.uuid().ok() == Some(uuid))
     });
+    let is_saved_display_gone = saved_display.is_some() && connected_display.is_none();
+    let display = connected_display.or_else(|| editor_display.clone());
+    let display_id = display.as_ref().map(|display| display.id());
     let window_bounds = match saved_bounds {
-        Some(bounds) if display == saved_display => bounds,
-        // The saved position is on a display that is gone.
-        Some(bounds) => {
-            WindowBounds::Windowed(Bounds::centered(None, bounds.get_bounds().size, cx))
-        }
-        None => WindowBounds::Windowed(Bounds::centered(
-            None,
+        Some(bounds) if !is_saved_display_gone => bounds,
+        Some(bounds) => WindowBounds::centered(display_id, bounds.get_bounds().size, cx),
+        None => WindowBounds::centered(
+            display_id,
             size(default_width.max(px(480.)), viewport_size.height),
             cx,
-        )),
+        ),
     };
 
-    let window_bounds = fit_to_displays(window_bounds, editor_display, cx);
+    let window_bounds = fit_to_displays(window_bounds, display.clone(), editor_display, cx);
 
     let build_window_options = workspace.read(cx).app_state().build_window_options;
-    let mut options = build_window_options(display, cx);
+    let mut options = build_window_options(display.and_then(|display| display.uuid().ok()), cx);
     options.window_bounds = Some(window_bounds);
     options.window_min_size = Some(size(px(300.), px(240.)));
     options.kind = WindowKind::Normal;
@@ -1249,6 +1249,9 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
                     cx.stop_propagation();
                 }
             });
+            window.on_unhandled_action_availability(move |action, _, cx| {
+                can_forward_to_editor(editor_window, action, cx)
+            });
             if focus {
                 window.activate_window();
             }
@@ -1267,13 +1270,21 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
 /// connected now.
 fn fit_to_displays(
     window_bounds: WindowBounds,
+    display: Option<Rc<dyn PlatformDisplay>>,
     editor_display: Option<Rc<dyn PlatformDisplay>>,
     cx: &App,
 ) -> WindowBounds {
     let fit = |bounds: Bounds<Pixels>| {
-        // Only X11 lets a window choose its position. Elsewhere, at most the
-        // size is ours to correct, and on Wayland a new transient window goes
-        // to its owner's monitor.
+        // Bounds are relative to the window's own display on macOS.
+        if cfg!(target_os = "macos") {
+            let monitors = display
+                .as_ref()
+                .map(|display| display.monitor_bounds())
+                .unwrap_or_default();
+            return fit_to_monitors(bounds, &monitors);
+        }
+        // Otherwise only X11 lets a window choose its position. Elsewhere, at
+        // most the size is ours to correct.
         if cx.compositor_name() == "X11" {
             let monitors = cx
                 .displays()
@@ -1405,24 +1416,34 @@ fn satellite_opened(
 /// brings that window forward. Returns false if the editor window cannot
 /// handle it either.
 fn forward_to_editor(editor_window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
-    // Navigation and text editing only ever make sense where the user is.
-    let name = action.name();
-    if name.starts_with("menu::") || name.starts_with("editor::") {
+    if !can_forward_to_editor(editor_window, action, cx) {
         return false;
     }
     let action = action.boxed_clone();
     editor_window
         .update(cx, |_, window, cx| {
-            if !window.is_action_available(action.as_ref(), cx) {
-                return false;
-            }
             // Activation has to be requested before the action runs, so that
             // whatever it opens or brings forward (a settings window, a
             // satellite) ends up in front of the editor window.
             window.activate_window();
             window.dispatch_action(action, cx);
-            true
         })
+        .is_ok()
+}
+
+/// Whether [`forward_to_editor`] would run the action.
+fn can_forward_to_editor(
+    editor_window: AnyWindowHandle,
+    action: &dyn Action,
+    cx: &mut App,
+) -> bool {
+    // Navigation and text editing only ever make sense where the user is.
+    let name = action.name();
+    if name.starts_with("menu::") || name.starts_with("editor::") {
+        return false;
+    }
+    editor_window
+        .update(cx, |_, window, cx| window.is_action_available(action, cx))
         .unwrap_or(false)
 }
 
@@ -1578,6 +1599,10 @@ impl SatelliteWindow {
     fn record_bounds(&self, window: &Window, cx: &App) -> bool {
         let bounds = window.window_bounds();
         let display = window.display(cx).and_then(|display| display.uuid().ok());
+        // Without a screen, macOS reports placeholder bounds.
+        if cfg!(target_os = "macos") && display.is_none() {
+            return false;
+        }
         let mut layout = self.layout.borrow_mut();
         let Some(surface) = layout.surface_mut(&self.key) else {
             return false;
@@ -1979,6 +2004,34 @@ mod tests {
         test.dispatch(satellite, RecordWindow, cx);
         assert_eq!(*test.action_windows.borrow(), [test.editor]);
         assert!(test.is_active(test.editor, cx));
+    }
+
+    #[gpui::test]
+    async fn test_forwarded_actions_are_available(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+        assert!(test.is_active(satellite, cx));
+
+        cx.update(|cx| {
+            assert!(cx.is_action_available(&RecordWindow));
+            assert!(!cx.is_action_available(&ShowDialog), "nothing handles it");
+            assert!(!cx.is_action_available(&menu::Cancel));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_opening_from_outside_uses_the_editor_window(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let satellite = test.pop_out(cx);
+        assert!(test.is_active(satellite, cx));
+
+        let window = crate::activate_any_workspace_window(&mut cx.to_async());
+        cx.run_until_parked();
+
+        assert_eq!(window.map(Into::into), Some(test.editor));
+        assert!(test.is_active(satellite, cx));
     }
 
     #[gpui::test]

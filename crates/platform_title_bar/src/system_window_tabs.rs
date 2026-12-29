@@ -75,6 +75,9 @@ impl SystemWindowTabs {
 
             cx.windows().iter().for_each(|handle| {
                 let _ = handle.update(cx, |_, window, cx| {
+                    if workspace::editor_window_for(*handle, cx) != *handle {
+                        return;
+                    }
                     window.set_tabbing_identifier(tabbing_identifier.clone());
                     if use_system_window_tabs {
                         let tabs = if let Some(tabs) = window.tabbed_windows() {
