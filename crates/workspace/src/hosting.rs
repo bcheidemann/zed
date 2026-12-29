@@ -15,8 +15,9 @@ use std::{any::TypeId, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use collections::{HashMap, HashSet};
 use gpui::{
     Action, AnyElement, AnyView, AnyWindowHandle, App, Bounds, Context, Decorations, Entity,
-    EntityId, FocusHandle, Focusable, Global, MouseButton, Render, Subscription, Task, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowId, WindowKind, actions, size,
+    EntityId, FocusHandle, Focusable, Global, MouseButton, PlatformDisplay, Render, Subscription,
+    Task, WeakEntity, Window, WindowBounds, WindowHandle, WindowId, WindowKind, actions, point,
+    size,
 };
 use theme::{CLIENT_SIDE_DECORATION_ROUNDING, ClientDecorationsExt as _};
 use ui::{Tooltip, prelude::*};
@@ -1013,13 +1014,16 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
     };
 
     let panel = content.panel.clone();
-    let Ok((viewport_size, default_width, title)) = editor_window.update(cx, |_, window, cx| {
-        (
-            window.viewport_size(),
-            panel.default_size(window, cx),
-            window_title(panel.as_ref(), window, cx),
-        )
-    }) else {
+    let Ok((viewport_size, default_width, title, editor_display)) =
+        editor_window.update(cx, |_, window, cx| {
+            (
+                window.viewport_size(),
+                panel.default_size(window, cx),
+                window_title(panel.as_ref(), window, cx),
+                window.display(cx),
+            )
+        })
+    else {
         return;
     };
     let display = saved_display.filter(|uuid| {
@@ -1039,6 +1043,8 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
             cx,
         )),
     };
+
+    let window_bounds = fit_to_displays(window_bounds, editor_display, cx);
 
     let build_window_options = workspace.read(cx).app_state().build_window_options;
     let mut options = build_window_options(display, cx);
@@ -1080,6 +1086,79 @@ fn open_satellite(workspace: Entity<Workspace>, key: SharedString, cx: &mut App)
         cx.update(|cx| satellite_opened(&layout, &key, multi_workspace, window, cx));
     })
     .detach();
+}
+
+/// Keeps a window that is about to open within reach on the displays that are
+/// connected now.
+fn fit_to_displays(
+    window_bounds: WindowBounds,
+    editor_display: Option<Rc<dyn PlatformDisplay>>,
+    cx: &App,
+) -> WindowBounds {
+    let fit = |bounds: Bounds<Pixels>| {
+        // Only X11 lets a window choose its position. Elsewhere, at most the
+        // size is ours to correct, and on Wayland a new transient window goes
+        // to its owner's monitor.
+        if cx.compositor_name() == "X11" {
+            let monitors = cx
+                .displays()
+                .iter()
+                .flat_map(|display| display.monitor_bounds())
+                .collect::<Vec<_>>();
+            fit_to_monitors(bounds, &monitors)
+        } else {
+            match editor_display.clone().or_else(|| cx.primary_display()) {
+                Some(display) => {
+                    Bounds::new(bounds.origin, bounds.size.min(&display.bounds().size))
+                }
+                None => bounds,
+            }
+        }
+    };
+    match window_bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(fit(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(fit(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(fit(bounds)),
+    }
+}
+
+/// Shrinks `window` to the monitor it mostly lies on, and moves it onto that
+/// monitor unless enough of it is already visible on some monitor.
+fn fit_to_monitors(window: Bounds<Pixels>, monitors: &[Bounds<Pixels>]) -> Bounds<Pixels> {
+    // 100px of the window, plus the client-side shadow that its bounds include.
+    const MIN_VISIBLE: Pixels = px(110.);
+
+    let overlap_area = |monitor: &Bounds<Pixels>| {
+        let overlap = window.intersect(monitor).size;
+        f32::from(overlap.width).max(0.) * f32::from(overlap.height).max(0.)
+    };
+    // `max_by` keeps the last of equal elements, and the first monitor is the
+    // one to fall back to.
+    let Some(target) = monitors
+        .iter()
+        .rev()
+        .max_by(|a, b| overlap_area(a).total_cmp(&overlap_area(b)))
+    else {
+        return window;
+    };
+
+    let size = window.size.min(&target.size);
+    let fitted = Bounds::new(window.origin, size);
+    let is_reachable = monitors.iter().any(|monitor| {
+        let overlap = fitted.intersect(monitor).size;
+        overlap.width >= MIN_VISIBLE.min(size.width)
+            && overlap.height >= MIN_VISIBLE.min(size.height)
+    });
+    if is_reachable {
+        return fitted;
+    }
+
+    let furthest = target.origin
+        + point(
+            target.size.width - size.width,
+            target.size.height - size.height,
+        );
+    Bounds::new(window.origin.max(&target.origin).min(&furthest), size)
 }
 
 fn satellite_opened(
@@ -1149,11 +1228,7 @@ fn satellite_opened(
 /// Runs an action the satellite could not handle in the editor window, and
 /// brings that window forward. Returns false if the editor window cannot
 /// handle it either.
-fn forward_to_editor(
-    editor_window: AnyWindowHandle,
-    action: &dyn Action,
-    cx: &mut App,
-) -> bool {
+fn forward_to_editor(editor_window: AnyWindowHandle, action: &dyn Action, cx: &mut App) -> bool {
     // Navigation and text editing only ever make sense where the user is.
     let name = action.name();
     if name.starts_with("menu::") || name.starts_with("editor::") {
@@ -2037,6 +2112,66 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn test_fit_to_monitors() {
+        let bounds = |x: f32, y: f32, width: f32, height: f32| {
+            Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+        };
+        let monitors = [bounds(0., 0., 1920., 1080.), bounds(1920., 0., 1280., 800.)];
+        let fit = |window| fit_to_monitors(window, &monitors);
+
+        let on_second = bounds(2100., 100., 700., 600.);
+        assert_eq!(fit(on_second), on_second);
+        let spanning = bounds(1800., 100., 700., 600.);
+        assert_eq!(fit(spanning), spanning);
+        let barely_visible = bounds(-590., 970., 700., 600.);
+        assert_eq!(fit(barely_visible), barely_visible);
+
+        // Too little would be visible.
+        assert_eq!(
+            fit(bounds(-591., 100., 700., 600.)),
+            bounds(0., 100., 700., 600.)
+        );
+        // In the gap below the shorter monitor.
+        assert_eq!(
+            fit(bounds(2100., 900., 700., 600.)),
+            bounds(1220., 480., 700., 600.)
+        );
+        // Larger than the monitor it is on.
+        assert_eq!(
+            fit(bounds(1920., 0., 1600., 1000.)),
+            bounds(1920., 0., 1280., 800.)
+        );
+        // Its monitor is gone.
+        assert_eq!(
+            fit_to_monitors(on_second, &monitors[..1]),
+            bounds(1220., 100., 700., 600.)
+        );
+        assert_eq!(fit_to_monitors(on_second, &[]), on_second);
+    }
+
+    #[gpui::test]
+    async fn test_restored_size_is_limited_to_the_display(cx: &mut TestAppContext) {
+        let test = Test::new(cx).await;
+        let satellite = test.pop_out(cx);
+        cx.simulate_window_resize(satellite, size(px(5000.), px(4000.)));
+        cx.update_window(satellite, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        test.update(cx, |workspace, window, cx| {
+            workspace.show_hosted_panel(test.panel.panel_id(), true, window, cx)
+        });
+        cx.run_until_parked();
+
+        let satellite = test.satellite(cx).expect("the satellite should reopen");
+        let display_size = cx.update(|cx| cx.displays()[0].bounds().size);
+        cx.update_window(satellite, |_, window, _| {
+            assert_eq!(window.viewport_size(), display_size);
+        })
+        .unwrap();
     }
 
     #[gpui::test]
