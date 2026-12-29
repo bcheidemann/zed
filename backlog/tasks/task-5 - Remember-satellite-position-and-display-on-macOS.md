@@ -1,9 +1,13 @@
 ---
 id: TASK-5
 title: Remember satellite position and display on macOS
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-29T15:08:02Z'
+updated_date: '2026-12-29T17:13:37Z'
+field_updated_at:
+  status: '2026-12-29T16:08:12.871Z'
+  content: '2026-12-29T17:13:37.189Z'
 labels:
   - macos
 milestone: m-0
@@ -17,6 +21,11 @@ ordinal: 5000
 workflow_history:
   - at: '2026-12-29T15:08:03Z'
     status: To Do
+  - at: '2026-12-29T16:08:12Z'
+    from: To Do
+    status: In Progress
+  - at: '2026-12-29T17:13:37Z'
+    checked: {ac: [1]}
 ---
 
 ## Description
@@ -32,7 +41,27 @@ About 60 lines plus tests. It is required that a satellite reopens at its last p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Position and display survive a restart
+- [x] #1 Position and display survive a restart
 - [ ] #2 At least 100px stays visible after a resolution change
 - [ ] #3 A disconnected display falls back to a connected one
 <!-- AC:END -->
+
+## Comments
+
+<!-- COMMENTS:BEGIN -->
+created: 2026-12-29T16:08:12Z
+
+---
+
+Written, not run on macOS. Still to check: that AppKit reports moves of a satellite dragged along by its editor, as saving relies on that, and that minimising or hiding does not save placeholder bounds. The display GPUI caches may lag behind the window losing its screen, which would get past the check in record_bounds.
+
+---
+
+created: 2026-12-29T17:13:37Z
+
+---
+
+Position and display survive a restart on macOS with the satellite and the editor on different displays, both checked by Ben and seen in the window server's Space assignment. Not tried on macOS: a resolution change and a disconnected display.
+
+---
+<!-- COMMENTS:END -->

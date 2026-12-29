@@ -24,7 +24,7 @@ Your Agent conversation and unsent draft carry over when the panel moves.
 
 ### Windows that stay where you put them
 
-- A panel window belongs to its main window: it is meant to stay in front of it, and closes with it.
+- A panel window is a separate window: it can be behind the main window, and moving or minimizing one does not affect the other. It closes with its main window.
 - When you switch projects within a main window, the panel window shows that project's panel.
 - Which panels are in separate windows, and their size, are remembered after a restart. Position and monitor are too, where your desktop allows it.
 - Each project remembers this too, so closing it and opening it again later brings its panel windows back. A panel you moved back to the dock stays docked.
@@ -37,6 +37,7 @@ The description shown next to a highlighted menu or list item is placed wherever
 
 ## Limitations
 
-- Built and tried on Linux only. macOS and Windows are not supported yet.
+- Tried on Linux, and only briefly on macOS. Windows is not supported.
+- On macOS, panel windows cannot be added to native window tabs.
 - On Wayland, the desktop chooses where panel windows open and on which monitor.
 - Only the Agent and Outline panels can be moved into their own windows.

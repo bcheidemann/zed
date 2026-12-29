@@ -256,6 +256,7 @@ pub(crate) fn request_resource_approval(
         })
     } else {
         cx.active_window()
+            .map(|window| crate::editor_window_for(window, cx))
             .and_then(|window| window.downcast::<MultiWorkspace>())
             .or_else(|| {
                 cx.windows()
