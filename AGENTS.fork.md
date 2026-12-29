@@ -36,9 +36,11 @@ GPUI comes from [bcheidemann/gpui](https://github.com/bcheidemann/gpui), pinned 
 
 Open PRs in `bcheidemann/zed` against `ben/main`, never against `zed-industries/zed` unless the user asks.
 
-## Features
+## Documentation
 
-When you add or change something a user of the fork would notice, update `FEATURES.md`.
+* Keep docs short and high level. Leave out edge cases, implementation details and anything the reader does not need.
+* `FEATURES.md` has one bullet of at most three sentences per feature. Edit it only when a feature is added, removed or fundamentally changed.
+* Do not add review markers or other notices to `README.md`. This overrides the hard rule in `AGENTS.md`.
 
 ## Backlog
 
