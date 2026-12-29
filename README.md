@@ -1,5 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
 # Zed
 
 **This is a fork of [Zed](https://github.com/zed-industries/zed).** See [what it adds](./FEATURES.md). It uses a [fork of GPUI](https://github.com/bcheidemann/gpui), which Cargo fetches automatically.
