@@ -894,6 +894,16 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[patch."https://github.com/zed-industries/gpui"]
+gpui = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui-macros = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_platform = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_shared_string = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_util = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_http_client = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_refineable = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+gpui_sum_tree = { git = "https://github.com/bcheidemann/gpui", rev = "b2ff3c21fe2b25cb071dc03bb0820135b99b6ce6" }
+
 [patch.crates-io]
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar

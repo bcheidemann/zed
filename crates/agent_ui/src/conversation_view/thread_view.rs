@@ -945,23 +945,27 @@ pub fn open_markdown_in_workspace(
             buffer.set_capability(language::Capability::ReadWrite, cx);
         });
 
-        workspace.update_in(cx, |workspace, window, cx| {
-            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
+        let workspace = workspace.downgrade();
+        cx.update(|window, cx| {
+            workspace::reveal_in_editor_window(&workspace, window, cx, |workspace, window, cx| {
+                let buffer =
+                    cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
 
-            workspace.add_item_to_active_pane(
-                Box::new(cx.new(|cx| {
-                    let mut editor =
-                        Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
-                    editor.set_breadcrumb_header(title);
-                    editor.disable_mouse_wheel_zoom();
-                    editor
-                })),
-                None,
-                true,
-                window,
-                cx,
-            );
-        })?;
+                workspace.add_item_to_active_pane(
+                    Box::new(cx.new(|cx| {
+                        let mut editor =
+                            Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
+                        editor.set_breadcrumb_header(title);
+                        editor.disable_mouse_wheel_zoom();
+                        editor
+                    })),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
+            })
+        })??;
         anyhow::Ok(())
     })
 }
@@ -1737,36 +1741,41 @@ impl ThreadView {
                 })
                 .log_err()
         } else {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.open_path(project_path, None, true, window, cx)
-                })
-                .log_err()
+            workspace::reveal_in_editor_window(
+                &self.workspace,
+                window,
+                cx,
+                |workspace, window, cx| workspace.open_path(project_path, None, true, window, cx),
+            )
+            .log_err()
         };
 
         let Some(open_task) = open_task else {
             return;
         };
 
-        window
-            .spawn(cx, async move |cx| {
-                let item = open_task.await?;
-                let Some(editor) = item.downcast::<Editor>() else {
-                    return anyhow::Ok(());
-                };
-                editor.update_in(cx, |editor, window, cx| {
-                    editor.change_selections(
-                        SelectionEffects::scroll(Autoscroll::center()),
-                        window,
-                        cx,
-                        |selections| {
-                            selections.select_ranges([position..position]);
-                        },
-                    );
-                })?;
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+        workspace::in_editor_window(window, cx, |window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    let item = open_task.await?;
+                    let Some(editor) = item.downcast::<Editor>() else {
+                        return anyhow::Ok(());
+                    };
+                    editor.update_in(cx, |editor, window, cx| {
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::center()),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([position..position]);
+                            },
+                        );
+                    })?;
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+        })
+        .log_err();
     }
 
     // turns
@@ -2474,11 +2483,15 @@ impl ThreadView {
         self.message_queue.resume();
 
         if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
+            workspace::update_in_editor_window(
+                &self.workspace,
+                window,
+                cx,
+                |workspace, window, cx| {
                     workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
+                },
+            )
+            .ok();
         }
 
         let contents_task = cx.spawn_in(window, async move |_this, cx| {
@@ -3336,11 +3349,18 @@ impl ThreadView {
                 return Err(error);
             }
             if should_be_following {
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        workspace.follow(CollaboratorId::Agent, window, cx);
-                    })
-                    .ok();
+                cx.update(|window, cx| {
+                    workspace::update_in_editor_window(
+                        &workspace,
+                        window,
+                        cx,
+                        |workspace, window, cx| {
+                            workspace.follow(CollaboratorId::Agent, window, cx);
+                        },
+                    )
+                })
+                .and_then(|result| result)
+                .log_err();
             }
 
             Ok(Some((entry.content, entry.tracked_buffers)))
@@ -3652,11 +3672,15 @@ impl ThreadView {
             conversation.authorize_permission_request(session_id, request_id, outcome, cx);
         });
         if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
+            workspace::update_in_editor_window(
+                &self.workspace,
+                window,
+                cx,
+                |workspace, window, cx| {
                     workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
+                },
+            )
+            .ok();
         }
         cx.notify();
     }
@@ -3711,11 +3735,15 @@ impl ThreadView {
             conversation.authorize_pending_tool_call(&session_id, kind, cx)
         })?;
         if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
+            workspace::update_in_editor_window(
+                &self.workspace,
+                window,
+                cx,
+                |workspace, window, cx| {
                     workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
+                },
+            )
+            .ok();
         }
         cx.notify();
         Some(())
@@ -4054,11 +4082,15 @@ impl ThreadView {
             conversation.authorize_with_granularity(session_id, request_id, is_allow, cx)
         })?;
         if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
+            workspace::update_in_editor_window(
+                &self.workspace,
+                window,
+                cx,
+                |workspace, window, cx| {
                     workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
+                },
+            )
+            .ok();
         }
         cx.notify();
         Some(())
@@ -4153,15 +4185,14 @@ impl ThreadView {
         let following = self.is_following(cx);
 
         self.should_be_following = !following;
-        self.workspace
-            .update(cx, |workspace, cx| {
-                if following {
-                    workspace.unfollow(CollaboratorId::Agent, window, cx);
-                } else {
-                    workspace.follow(CollaboratorId::Agent, window, cx);
-                }
-            })
-            .ok();
+        workspace::update_in_editor_window(&self.workspace, window, cx, |workspace, window, cx| {
+            if following {
+                workspace.unfollow(CollaboratorId::Agent, window, cx);
+            } else {
+                workspace.follow(CollaboratorId::Agent, window, cx);
+            }
+        })
+        .ok();
 
         telemetry::event!("Follow Agent Selected", following = !following);
     }
@@ -5178,9 +5209,11 @@ impl ThreadView {
             .project
             .upgrade()
             .and_then(|project| project.read(cx).find_project_path(&path, cx));
-        let Some(open_task) = self
-            .workspace
-            .update(cx, |workspace, cx| {
+        let Some(open_task) = workspace::reveal_in_editor_window(
+            &self.workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
                 if let Some(project_path) = project_path {
                     workspace.open_path(project_path, None, true, window, cx)
                 } else {
@@ -5194,9 +5227,9 @@ impl ThreadView {
                         cx,
                     )
                 }
-            })
-            .log_err()
-        else {
+            },
+        )
+        .log_err() else {
             return;
         };
         open_task.detach_and_log_err(cx);
@@ -7600,7 +7633,7 @@ impl Render for TokenUsageTooltip {
                                                 )
                                                 .on_click(move |_, window, cx| {
                                                     let _ =
-                                                        workspace.update(cx, |workspace, cx| {
+                                                        workspace::reveal_in_editor_window(&workspace, window, cx, |workspace, window, cx| {
                                                             let project =
                                                                 workspace.project().read(cx);
                                                             let paths = project_entry_ids
@@ -12067,9 +12100,11 @@ impl ThreadView {
             .read(cx)
             .find_project_path(&tool_call_location.path, cx);
 
-        let open_task = self
-            .workspace
-            .update(cx, |workspace, cx| {
+        let open_task = workspace::reveal_in_editor_window(
+            &self.workspace,
+            window,
+            cx,
+            |workspace, window, cx| {
                 if let Some(project_path) = project_path {
                     workspace.open_path(project_path, None, true, window, cx)
                 } else {
@@ -12083,39 +12118,44 @@ impl ThreadView {
                         cx,
                     )
                 }
-            })
-            .log_err()?;
-        window
-            .spawn(cx, async move |cx| {
-                let item = open_task.await?;
+            },
+        )
+        .log_err()?;
+        workspace::in_editor_window(window, cx, |window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    let item = open_task.await?;
 
-                let Some(active_editor) = item.downcast::<Editor>() else {
-                    return anyhow::Ok(());
-                };
+                    let Some(active_editor) = item.downcast::<Editor>() else {
+                        return anyhow::Ok(());
+                    };
 
-                active_editor.update_in(cx, |editor, window, cx| {
-                    let snapshot = editor.buffer().read(cx).snapshot(cx);
-                    if snapshot.as_singleton().is_some()
-                        && let Some(agent_location) = agent_location
-                        && let Some(anchor) = snapshot.anchor_in_excerpt(agent_location.position)
-                    {
-                        editor.change_selections(Default::default(), window, cx, |selections| {
-                            selections.select_anchor_ranges([anchor..anchor]);
-                        })
-                    } else {
-                        // ACP numbers lines from 1; editor rows start at 0.
-                        let row = tool_call_location
-                            .line
-                            .map_or(0, |line| line.saturating_sub(1));
-                        editor.change_selections(Default::default(), window, cx, |selections| {
-                            selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
-                        })
-                    }
-                })?;
+                    active_editor.update_in(cx, |editor, window, cx| {
+                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        if snapshot.as_singleton().is_some()
+                            && let Some(agent_location) = agent_location
+                            && let Some(anchor) =
+                                snapshot.anchor_in_excerpt(agent_location.position)
+                        {
+                            editor.change_selections(Default::default(), window, cx, |selections| {
+                                selections.select_anchor_ranges([anchor..anchor]);
+                            })
+                        } else {
+                            // ACP numbers lines from 1; editor rows start at 0.
+                            let row = tool_call_location
+                                .line
+                                .map_or(0, |line| line.saturating_sub(1));
+                            editor.change_selections(Default::default(), window, cx, |selections| {
+                                selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+                            })
+                        }
+                    })?;
 
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+        })
+        .log_err();
 
         None
     }
@@ -13798,8 +13838,11 @@ impl ThreadView {
                             .label_size(LabelSize::Small)
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 let abs_path = abs_path.clone();
-                                workspace
-                                    .update(cx, |workspace, cx| {
+                                workspace::reveal_in_editor_window(
+                                    &workspace,
+                                    window,
+                                    cx,
+                                    |workspace, window, cx| {
                                         workspace
                                             .open_abs_path(
                                                 abs_path,
@@ -13808,8 +13851,9 @@ impl ThreadView {
                                                 cx,
                                             )
                                             .detach_and_log_err(cx);
-                                    })
-                                    .ok();
+                                    },
+                                )
+                                .ok();
                             })),
                     )
                     .dismiss_action(
@@ -13875,8 +13919,11 @@ impl ThreadView {
                     })
                     .on_click(cx.listener(move |_, _, window, cx| {
                         let abs_path = abs_path.clone();
-                        workspace
-                            .update(cx, |workspace, cx| {
+                        workspace::reveal_in_editor_window(
+                            &workspace,
+                            window,
+                            cx,
+                            |workspace, window, cx| {
                                 workspace
                                     .open_abs_path(
                                         abs_path,
@@ -13885,8 +13932,9 @@ impl ThreadView {
                                         cx,
                                     )
                                     .detach_and_log_err(cx);
-                            })
-                            .ok();
+                            },
+                        )
+                        .ok();
                     }))
                     .into_any_element()
             })
@@ -14855,6 +14903,8 @@ pub(crate) fn open_link(
                 return;
             };
             let workspace = workspace.downgrade();
+            let revealed = workspace.clone();
+            workspace::reveal_in_editor_window(&revealed, window, cx, |_, window, cx| {
             window
                 .spawn(cx, async move |cx| {
                     let mut target = None;
@@ -14959,6 +15009,8 @@ pub(crate) fn open_link(
                     Ok(())
                 })
                 .detach_and_log_err(cx);
+            })
+            .log_err();
             return;
         }
     }
@@ -14984,88 +15036,100 @@ pub(crate) fn open_link(
             }
             _ => mention,
         };
-        workspace.update(cx, |workspace, cx| match mention {
-            MentionUri::File { abs_path } => {
-                open_abs_path_at_point(workspace, abs_path, None, window, cx);
-            }
-            MentionUri::PastedImage { .. } => {}
-            MentionUri::Directory { abs_path } => {
-                let project = workspace.project();
-                let Some(entry_id) = project.update(cx, |project, cx| {
-                    let path = project.find_project_path(abs_path, cx)?;
-                    project.entry_for_path(&path, cx).map(|entry| entry.id)
-                }) else {
-                    return;
-                };
+        workspace::reveal_in_editor_window(
+            &workspace.downgrade(),
+            window,
+            cx,
+            |workspace, window, cx| match mention {
+                MentionUri::File { abs_path } => {
+                    open_abs_path_at_point(workspace, abs_path, None, window, cx);
+                }
+                MentionUri::PastedImage { .. } => {}
+                MentionUri::Directory { abs_path } => {
+                    let project = workspace.project();
+                    let Some(entry_id) = project.update(cx, |project, cx| {
+                        let path = project.find_project_path(abs_path, cx)?;
+                        project.entry_for_path(&path, cx).map(|entry| entry.id)
+                    }) else {
+                        return;
+                    };
 
-                project.update(cx, |_, cx| {
-                    cx.emit(project::Event::RevealInProjectPanel(entry_id));
-                });
-            }
-            MentionUri::Symbol {
-                abs_path: path,
-                line_range,
-                ..
-            } => {
-                open_abs_path_at_point(
-                    workspace,
-                    path,
-                    Some(Point::new(*line_range.start(), 0)),
-                    window,
-                    cx,
-                );
-            }
-            MentionUri::Selection {
-                abs_path: Some(path),
-                line_range,
-                column,
-            } => {
-                open_abs_path_at_point(
-                    workspace,
-                    path,
-                    Some(Point::new(*line_range.start(), column.unwrap_or(0))),
-                    window,
-                    cx,
-                );
-            }
-            MentionUri::Selection { abs_path: None, .. } => {}
-            MentionUri::Thread { id, name } => {
-                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                    panel.update(cx, |panel, cx| {
-                        panel.open_thread(id, None, Some(name.into()), window, cx)
+                    project.update(cx, |_, cx| {
+                        cx.emit(project::Event::RevealInProjectPanel(entry_id));
                     });
                 }
-            }
-            MentionUri::Fetch { url } => {
-                cx.open_url(url.as_str());
-            }
-            MentionUri::Diagnostics { .. } => {}
-            MentionUri::TerminalSelection { .. } => {}
-            MentionUri::GitDiff { .. } => {}
-            MentionUri::MergeConflict { .. } => {}
-            MentionUri::Rule { name, .. } => {
-                crate::ui::open_migrated_rule(workspace, &name, window, cx);
-            }
-            MentionUri::Skill {
-                skill_file_path, ..
-            } => {
-                workspace
-                    .open_abs_path(
-                        skill_file_path,
-                        workspace::OpenOptions {
-                            focus: Some(true),
-                            ..Default::default()
-                        },
+                MentionUri::Symbol {
+                    abs_path: path,
+                    line_range,
+                    ..
+                } => {
+                    open_abs_path_at_point(
+                        workspace,
+                        path,
+                        Some(Point::new(*line_range.start(), 0)),
                         window,
                         cx,
-                    )
-                    .detach_and_log_err(cx);
-            }
-        })
+                    );
+                }
+                MentionUri::Selection {
+                    abs_path: Some(path),
+                    line_range,
+                    column,
+                } => {
+                    open_abs_path_at_point(
+                        workspace,
+                        path,
+                        Some(Point::new(*line_range.start(), column.unwrap_or(0))),
+                        window,
+                        cx,
+                    );
+                }
+                MentionUri::Selection { abs_path: None, .. } => {}
+                MentionUri::Thread { id, name } => {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.open_thread(id, None, Some(name.into()), window, cx)
+                        });
+                    }
+                }
+                MentionUri::Fetch { url } => {
+                    cx.open_url(url.as_str());
+                }
+                MentionUri::Diagnostics { .. } => {}
+                MentionUri::TerminalSelection { .. } => {}
+                MentionUri::GitDiff { .. } => {}
+                MentionUri::MergeConflict { .. } => {}
+                MentionUri::Rule { name, .. } => {
+                    crate::ui::open_migrated_rule(workspace, &name, window, cx);
+                }
+                MentionUri::Skill {
+                    skill_file_path, ..
+                } => {
+                    workspace
+                        .open_abs_path(
+                            skill_file_path,
+                            workspace::OpenOptions {
+                                focus: Some(true),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        )
+                        .detach_and_log_err(cx);
+                }
+            },
+        )
+        .log_err();
     } else {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_url_or_file(&url, None, window, cx);
-        });
+        workspace::reveal_in_editor_window(
+            &workspace.downgrade(),
+            window,
+            cx,
+            |workspace, window, cx| {
+                workspace.open_url_or_file(&url, None, window, cx);
+            },
+        )
+        .log_err();
     }
 }
 

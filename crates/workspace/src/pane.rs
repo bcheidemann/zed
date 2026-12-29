@@ -1226,6 +1226,11 @@ impl Pane {
 
         let mut replaces_existing_item_in_pane = false;
 
+        // An item built by a panel's code belongs to the editor, and must not
+        // follow the panel into its own window.
+        let editor_window = crate::editor_window_for(window.window_handle(), cx);
+        cx.detach_entity_tree(item.item_id(), editor_window);
+
         if !item_already_exists {
             self.close_items_on_item_open(window, cx);
         }

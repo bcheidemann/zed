@@ -208,7 +208,7 @@ pub async fn write_default_window_bounds(
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WindowBoundsJson {
     Windowed {
         x: i32,
@@ -5557,6 +5557,7 @@ mod tests {
                 project_groups: vec![],
                 sidebar_open: true,
                 sidebar_state: None,
+                satellites: Vec::new(),
             },
         )
         .await;
@@ -5569,6 +5570,7 @@ mod tests {
                 project_groups: vec![],
                 sidebar_open: false,
                 sidebar_state: None,
+                satellites: Vec::new(),
             },
         )
         .await;

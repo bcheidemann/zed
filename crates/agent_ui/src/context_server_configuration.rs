@@ -32,6 +32,7 @@ pub(crate) fn init(language_registry: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, cx
         | extension::Event::ConfigureExtensionRequested(manifest) => {
             let Some(multi_workspace) = cx
                 .active_window()
+                .map(|window| workspace::editor_window_for(window, cx))
                 .and_then(|window| window.downcast::<MultiWorkspace>())
             else {
                 return;
