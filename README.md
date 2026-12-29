@@ -2,7 +2,7 @@
 > Remove this line to confirm you've reviewed this PR before submitting.
 # Zed
 
-**This is a fork of [Zed](https://github.com/zed-industries/zed).** See [what it adds](./FEATURES.md). Building it requires a companion GPUI checkout at `../gpui` with changes that are not yet published.
+**This is a fork of [Zed](https://github.com/zed-industries/zed).** See [what it adds](./FEATURES.md). It uses a [fork of GPUI](https://github.com/bcheidemann/gpui), which Cargo fetches automatically.
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
